@@ -5,8 +5,8 @@ local VERSION = "1.6.0-alpha.63"
 local REPOSITORY = "ssj8vegetrunks/HELIOS"
 local argument = (...)
 local runtimeOnly = argument == "runtime"
--- Isolated compatibility test branch; switch back before a public-alpha merge.
-local branch = (not runtimeOnly and argument) or "testing/legacy-compatibility"
+-- Public alpha is the default; the isolated compatibility branch remains selectable.
+local branch = (not runtimeOnly and argument) or "testing/public-alpha"
 if branch ~= "testing/public-alpha" and branch ~= "testing/legacy-compatibility" then
     error("Unsupported HELIOS installation branch", 0)
 end

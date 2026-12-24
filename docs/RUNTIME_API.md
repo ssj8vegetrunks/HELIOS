@@ -1,7 +1,7 @@
 # HELIOS Runtime â€” Contract 1
 
-**Status:** local development, Runtime 1.0.0-alpha.3 / Core 1.6.0-alpha.63.
-Neither a release nor a certification of Minecraft or ComputerCraft versions.
+**Status:** public alpha, Runtime 1.0.0-alpha.3 / Core 1.6.0-alpha.63.
+This is an alpha release, not a certification of all Minecraft or ComputerCraft versions.
 
 ## Architecture
 The standalone bootstrap embeds exactly the same provider code deployed to
@@ -120,21 +120,35 @@ calibration are live-confirmed. Calibration completion, dispatch under load,
 and detach/reconnect stability remain to be confirmed.
 User confirmed that touching the external Advanced Monitor successfully navigates the Control Room.
 
-### Fresh GitHub installation test
+### GitHub installation validation and public alpha promotion
 
-Use a new Advanced Computer in each pack; do not wipe the established local
-Alpha 63 test installation. Test branch: `testing/legacy-compatibility`.
-The branch bootstrap defaults to that branch, pins a Git revision and verifies
-the binary sizes of downloaded packages. On both hosts, use two separate shell
-commands (compatible with old wget):
+The same compatibility-branch installer was tested on StoneBlock 1.12.2
+(ComputerCraft 1.80pr1 / CraftOS 1.8) and ATM10 v7.2 (Minecraft 1.21.1 /
+CC:Tweaked). Test revision: `d7c0cfce62b3b74270d817750f91589727e697af`.
 
+- StoneBlock: fresh GitHub installation passed, the installed runtime passed
+  required capability checks, and Alpha 63 detected reactor and storage
+  hardware. The local preview also demonstrated reactor hot-attachment,
+  calibration entry, and external monitor touch navigation.
+- ATM10: GitHub deployment passed; all 34 installed package files matched
+  the test build, and the Control Room reported SYSTEM READY with active
+  power reactor dispatch and stable turbines. The modern runtime report,
+  independent fresh-state commissioning, reboot, and protected networking
+  tests remain to be completed.
+- No universal compatibility claim is made. Draconic lifecycle and world
+  reload behavior are separate from this runtime validation.
+
+The public-alpha bootstrap now defaults to `testing/public-alpha`; its
+package contents are identical to the tested revision. For an older CraftOS
+host, use two separate commands:
+
+```lua
+wget https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/install.lua helios-install63
+helios-install63
 ```
-wget https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/legacy-compatibility/install.lua helios-install
-helios-install
-```
 
-Select Mainframe and desired options. Run `helios runtime` after installation,
-then `helios`. Check peripheral discovery, monitor touch, calibration and
-demand response; reboot once to verify startup if desired. Expected profile:
-LEGACY on StoneBlock and NATIVE on modern CC:Tweaked if all checked APIs are
-native. Modern and fresh Git-based live installs remain pending.
+Use a new Advanced Computer for independent testing. After installation,
+run `helios runtime`, then `helios`. The original issue #4 concerned an
+incorrect download size, reproduced with the older text-mode HTTP transfer.
+Binary transfer preserves the final newline, and package size verification
+remains enforced. Reporter confirmation is still requested.

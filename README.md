@@ -11,7 +11,16 @@ control, and read-only facility telemetry for a HELIOS Mainframe.
 
 ## Quick start
 
-Install HELIOS Core (choose Mainframe or Remote when prompted):
+Install HELIOS Core (choose Mainframe or Remote when prompted).
+
+**Alpha 63 / Runtime 1.0.0-alpha.3:** the installer selects native or bundled
+capabilities instead of requiring a separate legacy build. GitHub-based
+installation and startup have been tested on StoneBlock (Minecraft 1.12.2,
+ComputerCraft 1.80pr1) and ATM10 v7.2 (Minecraft 1.21.1, CC:Tweaked).
+Run `helios runtime` for a capability report; compatibility with other hosts
+and hardware modules remains subject to testing.
+
+On modern CraftOS:
 
 ```lua
 wget run https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/install.lua
@@ -20,8 +29,8 @@ wget run https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-
 On legacy CraftOS versions which do not support the `wget run` command, download and run separately:
 
 ```lua
-wget https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/install.lua install.lua
-install.lua
+wget https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/install.lua helios-install63
+helios-install63
 ```
 
 Run the standalone read-only hardware Probe:
@@ -518,7 +527,7 @@ turbine inductors, verified reactor active state, and individual steam-reactor
 rods. It does not alter fluid or item port modes. Facility-level orchestration
 and additional specialized storage adapters come later.
 
-### HELIOS runtime (development)
+### HELIOS runtime (public alpha)
 Run `helios runtime` to view the installed runtime capability report, or
 `runtime_probe` (standalone) before installing. See
 [Runtime Contract 1](docs/RUNTIME_API.md) for provider semantics and limitations.
