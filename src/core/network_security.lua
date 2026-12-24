@@ -1,4 +1,6 @@
 local security = {}
+local runtime = dofile("/helios/runtime/platform.lua")
+local bit32 = runtime.getBitwise()
 
 -- CC:Tweaked has no portable cryptographic API. This keyed 128-bit integrity
 -- tag isolates ordinary multiplayer networks and rejects casual cross-control.
@@ -56,7 +58,8 @@ local function digest(key, text)
         mix(text .. "\4" .. key .. "\5" .. text, 0x85ebca6b),
         mix(key .. "\6" .. text .. "\7" .. string.reverse(key), 0xc2b2ae35),
     }
-    return string.format("%08x%08x%08x%08x", values[1], values[2], values[3], values[4])
+    return runtime.hex32(values[1]) .. runtime.hex32(values[2]) ..
+        runtime.hex32(values[3]) .. runtime.hex32(values[4])
 end
 
 function security.enabled(config)

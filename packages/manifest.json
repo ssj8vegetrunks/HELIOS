@@ -1,16 +1,30 @@
 {
   "schema_version": 1,
-  "core_version": "1.6.0-alpha.61",
+  "core_version": "1.6.0-alpha.63",
   "packages": {
+    "runtime": {
+      "kind": "runtime",
+      "name": "HELIOS Runtime",
+      "required": [],
+      "files": [
+        {
+          "source": "src/runtime/platform.lua",
+          "path": "runtime/platform.lua",
+          "bytes": 18043
+        }
+      ]
+    },
     "core": {
       "kind": "core",
       "name": "HELIOS Core",
-      "required": [],
+      "required": [
+        "runtime"
+      ],
       "files": [
         {
           "source": "src/helios.lua",
           "path": "helios.lua",
-          "bytes": 20665
+          "bytes": 21081
         },
         {
           "source": "src/core/accessibility.lua",
@@ -23,9 +37,14 @@
           "bytes": 1375
         },
         {
+          "source": "src/core/compat.lua",
+          "path": "core/compat.lua",
+          "bytes": 115
+        },
+        {
           "source": "src/core/config.lua",
           "path": "core/config.lua",
-          "bytes": 11550
+          "bytes": 11667
         },
         {
           "source": "src/core/i18n.lua",
@@ -60,7 +79,7 @@
         {
           "source": "src/core/display.lua",
           "path": "core/display.lua",
-          "bytes": 6996
+          "bytes": 7907
         },
         {
           "source": "src/core/facility_protocol.lua",
@@ -80,17 +99,17 @@
         {
           "source": "src/core/mainframe_authority.lua",
           "path": "core/mainframe_authority.lua",
-          "bytes": 2106
+          "bytes": 2150
         },
         {
           "source": "src/core/module_loader.lua",
           "path": "core/module_loader.lua",
-          "bytes": 5288
+          "bytes": 5307
         },
         {
           "source": "src/core/module_manager.lua",
           "path": "core/module_manager.lua",
-          "bytes": 5967
+          "bytes": 6093
         },
         {
           "source": "src/core/network.lua",
@@ -100,7 +119,7 @@
         {
           "source": "src/core/network_security.lua",
           "path": "core/network_security.lua",
-          "bytes": 5270
+          "bytes": 5399
         },
         {
           "source": "src/core/ui.lua",
@@ -120,7 +139,7 @@
         {
           "source": "src/mainframe/main.lua",
           "path": "mainframe/main.lua",
-          "bytes": 181144
+          "bytes": 181016
         },
         {
           "source": "src/mainframe/manual_control.lua",
@@ -130,12 +149,12 @@
         {
           "source": "src/mainframe/reactor_governor.lua",
           "path": "mainframe/reactor_governor.lua",
-          "bytes": 68656
+          "bytes": 68819
         },
         {
           "source": "src/mainframe/turbine_governor.lua",
           "path": "mainframe/turbine_governor.lua",
-          "bytes": 51168
+          "bytes": 51331
         }
       ]
     },
@@ -154,7 +173,7 @@
         {
           "source": "src/core/display.lua",
           "path": "core/display.lua",
-          "bytes": 6996
+          "bytes": 7907
         },
         {
           "source": "src/core/gui.lua",
@@ -174,7 +193,7 @@
         {
           "source": "src/core/network_security.lua",
           "path": "core/network_security.lua",
-          "bytes": 5270
+          "bytes": 5399
         },
         {
           "source": "src/core/ui.lua",
@@ -189,7 +208,7 @@
         {
           "source": "src/terminal/main.lua",
           "path": "terminal/main.lua",
-          "bytes": 32817
+          "bytes": 32862
         }
       ]
     },
@@ -218,7 +237,7 @@
         {
           "source": "src/core/network_security.lua",
           "path": "core/network_security.lua",
-          "bytes": 5270
+          "bytes": 5399
         },
         {
           "source": "draconic_guardian.lua",
@@ -237,7 +256,7 @@
         {
           "source": "src/core/network_security.lua",
           "path": "core/network_security.lua",
-          "bytes": 5270
+          "bytes": 5399
         },
         {
           "source": "src/draconic/profiler.lua",
@@ -261,7 +280,7 @@
         {
           "source": "module-pack/manifest.json",
           "path": "modules/manifest.json",
-          "bytes": 2127
+          "bytes": 2163
         },
         {
           "source": "module-pack/extreme_reactors/reactor_adapter.lua",
@@ -276,7 +295,7 @@
         {
           "source": "module-pack/universal_energy/storage_adapter.lua",
           "path": "modules/universal_energy/storage_adapter.lua",
-          "bytes": 10447
+          "bytes": 10610
         }
       ]
     },
@@ -307,7 +326,7 @@
         {
           "source": "src/gui/control-room/manifest.lua",
           "path": "gui/control-room/manifest.lua",
-          "bytes": 1136
+          "bytes": 1172
         },
         {
           "source": "src/gui/control-room/renderer.lua",

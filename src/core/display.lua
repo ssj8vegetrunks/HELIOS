@@ -1,4 +1,5 @@
 local display = {}
+local runtime = dofile("/helios/core/compat.lua")
 
 -- @section MONITOR DISCOVERY AND MIRRORING
 local native = term.current()
@@ -7,6 +8,20 @@ local proxy
 local monitorProxy
 local active = false
 local textScale = 0.5
+-- Older terminals can set cursor blinking but cannot read it back.
+local nativeBlink, monitorBlink = false, false
+local function getNativeBlink()
+    if type(native.getCursorBlink) == "function" then return native.getCursorBlink() end
+    return nativeBlink
+end
+local function getMonitorBlink()
+    local monitor = monitors[1]
+    if monitor and type(monitor.getCursorBlink) == "function" then
+        local ok, value = pcall(monitor.getCursorBlink)
+        if ok then return value end
+    end
+    return monitorBlink
+end
 
 local function isMonitor(name)
     local types = { peripheral.getType(name) }
@@ -28,7 +43,8 @@ local function refreshMonitors()
                 end
                 pcall(monitor.setBackgroundColor, native.getBackgroundColor())
                 pcall(monitor.setTextColor, native.getTextColor())
-                pcall(monitor.setCursorBlink, native.getCursorBlink())
+                pcall(monitor.setCursorBlink, getNativeBlink())
+                monitorBlink = getNativeBlink()
                 found[#found + 1] = monitor
             end
         end
@@ -41,7 +57,7 @@ local function mirror(method, ...)
     for _, monitor in ipairs(monitors) do
         pcall(monitor[method], ...)
     end
-    return table.unpack(results)
+    return runtime.unpack(results)
 end
 
 local function monitorMirror(method, ...)
@@ -54,7 +70,8 @@ local function monitorValue(method, fallback, ...)
         local ok, a, b = pcall(monitor[method], ...)
         if ok then return a, b end
     end
-    return fallback[method](...)
+    if type(fallback[method]) == "function" then return fallback[method](...) end
+    return nil
 end
 
 local function buildProxy()
@@ -65,8 +82,11 @@ local function buildProxy()
     target.clearLine = function(...) return mirror("clearLine", ...) end
     target.getCursorPos = function(...) return native.getCursorPos(...) end
     target.setCursorPos = function(...) return mirror("setCursorPos", ...) end
-    target.setCursorBlink = function(...) return mirror("setCursorBlink", ...) end
-    target.getCursorBlink = function(...) return native.getCursorBlink(...) end
+    target.setCursorBlink = function(value)
+        nativeBlink, monitorBlink = value == true, value == true
+        return mirror("setCursorBlink", value)
+    end
+    target.getCursorBlink = getNativeBlink
     target.isColor = function(...) return native.isColor(...) end
     target.getSize = function(...)
         local width, height = native.getSize(...)
@@ -89,8 +109,13 @@ local function buildProxy()
     target.setBackgroundColour = target.setBackgroundColor
     target.getBackgroundColour = target.getBackgroundColor
     target.isColour = target.isColor
-    target.setPaletteColor = function(...) return mirror("setPaletteColor", ...) end
-    target.getPaletteColor = function(...) return native.getPaletteColor(...) end
+    target.setPaletteColor = function(...)
+        if type(native.setPaletteColor) == "function" then return mirror("setPaletteColor", ...) end
+        return monitorMirror("setPaletteColor", ...)
+    end
+    target.getPaletteColor = function(...)
+        if type(native.getPaletteColor) == "function" then return native.getPaletteColor(...) end
+    end
     target.setPaletteColour = target.setPaletteColor
     target.getPaletteColour = target.getPaletteColor
     return target
@@ -105,8 +130,11 @@ local function buildMonitorProxy()
     target.clearLine = function(...) return monitorMirror("clearLine", ...) end
     target.getCursorPos = function(...) return monitorValue("getCursorPos", native, ...) end
     target.setCursorPos = function(...) return monitorMirror("setCursorPos", ...) end
-    target.setCursorBlink = function(...) return monitorMirror("setCursorBlink", ...) end
-    target.getCursorBlink = function(...) return monitorValue("getCursorBlink", native, ...) end
+    target.setCursorBlink = function(value)
+        monitorBlink = value == true
+        return monitorMirror("setCursorBlink", value)
+    end
+    target.getCursorBlink = getMonitorBlink
     target.isColor = function(...) return monitorValue("isColor", native, ...) end
     target.getSize = function(...)
         local width, height

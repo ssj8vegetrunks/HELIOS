@@ -1,4 +1,5 @@
 local terminal = {}
+local compat = dofile("/helios/core/compat.lua")
 
 -- @section REMOTE TERMINAL RUNTIME
 function terminal.run(config)
@@ -54,7 +55,7 @@ function terminal.run(config)
     -- @section LOCAL ALARMS
     local function playSound(sound, pitch, volume)
         for _, name in ipairs(peripheral.getNames()) do
-            if peripheral.hasType(name, "speaker") then
+            if compat.hasType(name, "speaker") then
                 pcall(peripheral.call, name, "playSound", sound, volume or 1.5, pitch)
             end
         end

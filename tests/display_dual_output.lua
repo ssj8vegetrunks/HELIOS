@@ -1,3 +1,9 @@
+local originalDofile = dofile
+dofile = function(path)
+    if path:sub(1,8) == "/helios/" then path = "src/" .. path:sub(9) end
+    return originalDofile(path)
+end
+table.unpack = table.unpack or unpack -- Standalone LuaJ harness; CraftOS provides table.unpack.
 local function surface(width, height)
     return {
         write=function() end, blit=function() end, clear=function() end, clearLine=function() end,
@@ -33,3 +39,28 @@ assert(w==57 and h==38, "monitor-only output must use the large canvas")
 display.useNative(); w,h=term.getSize()
 assert(w==51 and h==19, "native output must restore compact terminal dimensions")
 print("dual display tests passed")
+
+-- Simulate legacy devices without cursor-blink getters or optional palette methods.
+display.stop()
+native.getCursorBlink, monitor.getCursorBlink = nil, nil
+native.setPaletteColor, native.getPaletteColor = nil, nil
+monitor.setPaletteColor, monitor.getPaletteColor = nil, nil
+local nativeBlink, monitorBlink
+native.setCursorBlink = function(value) nativeBlink = value end
+monitor.setCursorBlink = function(value) monitorBlink = value end
+display = dofile("src/core/display.lua")
+display.start({ui={monitorTextScale=0.5}})
+assert(display.count()==1, "legacy monitor recognized")
+assert(current.getCursorBlink()==false, "legacy default blink")
+current.setCursorBlink(true)
+assert(nativeBlink==true and monitorBlink==true and current.getCursorBlink()==true, "legacy mirrored blink")
+display.useMonitors()
+current.setCursorBlink(false)
+assert(nativeBlink==true and monitorBlink==false and current.getCursorBlink()==false, "monitor-only blink")
+current.setPaletteColor(1,0,0,0)
+assert(current.getPaletteColor(1)==nil, "optional monitor palette")
+display.useMirrored()
+current.setPaletteColor(1,0,0,0)
+assert(current.getPaletteColor(1)==nil, "optional native palette")
+assert(display.refresh()==1, "legacy monitor refresh")
+print("legacy display tests passed")

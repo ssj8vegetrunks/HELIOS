@@ -1,6 +1,10 @@
-bit32 = bit32 or require("bit32")
+local originalDofile = dofile
+dofile = function(path)
+    if path:sub(1,8)=="/helios/" then path="src/"..path:sub(9) end
+    return originalDofile(path)
+end
 os.getComputerID = os.getComputerID or function() return 10 end
-os.epoch = os.epoch or function() return 1000000 end
+os.epoch = os.epoch or function() return 1700000000000 end
 
 local security = dofile("src/core/network_security.lua")
 local protected = { network = { securityEnabled = true, securityKey = "correct horse battery" } }
@@ -9,7 +13,7 @@ local open = { network = { securityEnabled = false, securityKey = "" } }
 
 assert(security.enabled(protected), "a valid enabled key must activate protection")
 assert(not security.enabled(open), "open networks must remain supported")
-assert(#security.networkId(protected) == 12, "protected networks need a short public identity")
+assert(security.networkId(protected) == "723A391A7C2D", "network ID must match independent reference")
 local message = assert(security.sign({ helios=true, kind="hello", payload={ b=2, a=1 } },
     protected, "helios.v1"))
 assert(security.verify(message, protected, "helios.v1", message.networkSentAt),

@@ -1288,9 +1288,12 @@ function governor.evaluateAll(memory, reactors, turbines, control, context)
         reactor.governor.commissioningIndex = completed + 1
         reactor.governor.commissioningTotal = commissioningTotal
     end
+    -- LuaJ 2.x can invalidate next() when removing its current key.
+    local expired = {}
     for name in pairs(memory.reactors or {}) do
-        if not present[name] then memory.reactors[name] = nil end
+        if not present[name] then expired[#expired + 1] = name end
     end
+    for _, name in ipairs(expired) do memory.reactors[name] = nil end
     return reactors, demand, activeTurbines, demandError
 end
 

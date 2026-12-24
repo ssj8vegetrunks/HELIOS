@@ -13,6 +13,7 @@ function config.load()
        loaded.role ~= "guardian" and loaded.role ~= "profiler" then
         error("HELIOS configuration contains an invalid role.", 0)
     end
+    if loaded.releaseBranch ~= "testing/legacy-compatibility" then loaded.releaseBranch = "testing/public-alpha" end
     loaded.discovery = loaded.discovery or {}
     if loaded.discovery.defaultMode ~= "manual" then
         loaded.discovery.defaultMode = "event"

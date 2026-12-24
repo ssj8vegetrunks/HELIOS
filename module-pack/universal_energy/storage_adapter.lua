@@ -216,9 +216,12 @@ function adapter.readAll(devices, powerConfig)
             end
         end
     end
+    -- LuaJ 2.x can invalidate next() when removing its current key.
+    local expired = {}
     for name in pairs(previousSamples) do
-        if not present[name] then previousSamples[name] = nil end
+        if not present[name] then expired[#expired + 1] = name end
     end
+    for _, name in ipairs(expired) do previousSamples[name] = nil end
     table.sort(storages, function(a, b) return a.name < b.name end)
     return storages
 end

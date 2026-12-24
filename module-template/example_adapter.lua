@@ -16,7 +16,13 @@ function adapter.matches(name)
     if type(name) ~= "string" or not peripheral.isPresent(name) then
         return false
     end
-    return peripheral.hasType(name, "example_peripheral_type") == true
+    if type(peripheral.hasType) == "function" then
+        return peripheral.hasType(name, "example_peripheral_type") == true
+    end
+    for _, kind in ipairs({peripheral.getType(name)}) do
+        if kind == "example_peripheral_type" then return true end
+    end
+    return false
 end
 
 function adapter.read(device)

@@ -13,19 +13,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "packages" / "manifest.json"
-VERSION = "1.6.0-alpha.61"
+VERSION = "1.6.0-alpha.63"
 DOFILE = re.compile(r'dofile\(\s*["\']/helios/(?P<path>[^"\']+\.lua)["\']\s*\)')
 
 
 PACKAGES = {
+    "runtime": {
+        "kind": "runtime",
+        "name": "HELIOS Runtime",
+        "required": [],
+        "files": ["src/runtime/platform.lua"],
+    },
     "core": {
         "kind": "core",
         "name": "HELIOS Core",
-        "required": [],
+        "required": ["runtime"],
         "files": [
             "src/helios.lua",
             "src/core/accessibility.lua",
             "src/core/calculations.lua",
+            "src/core/compat.lua",
             "src/core/config.lua",
             "src/core/i18n.lua",
             "src/core/power_format.lua",

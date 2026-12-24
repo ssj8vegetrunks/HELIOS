@@ -1,4 +1,5 @@
 local mainframe = {}
+local compat = dofile("/helios/core/compat.lua")
 
 -- @section STARTUP AND RUNTIME STATE
 function mainframe.run(config)
@@ -43,7 +44,7 @@ function mainframe.run(config)
             deferred[#deferred + 1] = event
         end
         for _, event in ipairs(deferred) do
-            os.queueEvent(table.unpack(event))
+            os.queueEvent(compat.unpack(event))
         end
     end
     local operationalLog
@@ -368,9 +369,8 @@ function mainframe.run(config)
         local conflicts = {}
         for id, claims in pairs(identityClaims) do
             local count = 0
-            for claim, seenAt in pairs(claims) do
-                if now - seenAt <= 10 then count = count + 1 else claims[claim] = nil end
-            end
+            compat.prune(claims, function(_, seenAt) return now - seenAt > 10 end)
+            for _ in pairs(claims) do count = count + 1 end
             if tonumber(id) == os.getComputerID() then count = count + 1 end
             if count > 1 then conflicts[#conflicts + 1] = tonumber(id) or id end
         end
@@ -537,9 +537,7 @@ function mainframe.run(config)
                 add(level, name .. ":missing", alarmName(name) .. " CONNECTION LOST")
             end
         end
-        for key in pairs(conditionSamples) do
-            if not activeKeys[key] then conditionSamples[key] = nil end
-        end
+        compat.prune(conditionSamples, function(key) return not activeKeys[key] end)
         table.sort(candidates, function(a, b)
             if a.level ~= b.level then return a.level > b.level end
             return a.key < b.key
@@ -867,14 +865,9 @@ function mainframe.run(config)
 
     local function refreshFacilities()
         local now = network.now()
-        local removed = 0
-        for nodeId, facility in pairs(facilities) do
-            if now - (tonumber(facility.lastSeen) or 0) > FACILITY_ONLINE_WINDOW then
-                facilities[nodeId] = nil
-                loggedStates.facilities[nodeId] = nil
-                removed = removed + 1
-            end
-        end
+        local removed = compat.prune(facilities, function(_, facility)
+            return now - (tonumber(facility.lastSeen) or 0) > FACILITY_ONLINE_WINDOW
+        end, function(nodeId) loggedStates.facilities[nodeId] = nil end)
         refreshIdConflicts()
         saveFacilities()
         return removed
@@ -1061,9 +1054,9 @@ function mainframe.run(config)
         local assignment = ({ reactor = true, turbine = true, battery = true, all = true })[message.display]
             and message.display or "all"
         local key = tostring(sender) .. ":" .. claim
-        for savedKey, remote in pairs(terminals) do
-            if savedKey ~= key and tonumber(remote.id) == sender then terminals[savedKey] = nil end
-        end
+        compat.prune(terminals, function(savedKey, remote)
+            return savedKey ~= key and tonumber(remote.id) == sender
+        end)
         local previous = terminals[key]
         terminals[key] = {
             id = sender,

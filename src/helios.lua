@@ -1,5 +1,12 @@
 -- @section PROGRAM ENTRYPOINT
 local args = { ... }
+local runtime = dofile("/helios/runtime/platform.lua")
+local runtimeReport = runtime.inspect(nil, "runtime", {shell = shell})
+if args[1] == "runtime" then
+    runtime.showReport(runtimeReport)
+    return
+end
+if args[1] == nil then runtime.requireReady(runtimeReport) end
 local config = dofile("/helios/core/config.lua").load()
 
 if args[1] == "logs" then
@@ -119,7 +126,7 @@ if args[1] == "language" then
     local action = args[2] or "list"
     local catalog = { de_de = "Deutsch", en_pi = "Pirate English", es_es = "Espanol", fr_ca = "Francais (Canada)" }
     local catalogOrder = { "de_de", "en_pi", "es_es", "fr_ca" }
-    local baseUrl = "https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/src/lang/"
+    local baseUrl = "https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/" .. config.releaseBranch .. "/src/lang/"
     local function download(id)
         if not catalog[id] then error("Unknown HELIOS language pack: " .. tostring(id), 0) end
         if not http or type(http.get) ~= "function" then error("HTTP is disabled; language pack cannot be downloaded.", 0) end
@@ -294,6 +301,7 @@ end
 if args[1] == "status" then
     print("HELIOS Core: " .. tostring(config.version))
     print("Role: " .. tostring(config.role))
+    print("Runtime: " .. runtimeReport.profile .. " / contract " .. runtimeReport.contractVersion)
     if config.role == "mainframe" then
         local moduleLoader = dofile("/helios/core/module_loader.lua")
         local versions, reason = moduleLoader.versions(config.version)
@@ -442,6 +450,7 @@ if args[1] == "storage" or args[1] == "batteries" then
     return
 end
 
+runtime.requireReady(runtimeReport)
 if config.role == "mainframe" then
     dofile("/helios/mainframe/main.lua").run(config)
 elseif config.role == "terminal" then

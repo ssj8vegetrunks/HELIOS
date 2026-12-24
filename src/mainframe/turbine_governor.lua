@@ -1025,9 +1025,12 @@ function governor.evaluateAll(memory, turbines, control, context)
         turbineContext.dispatchMode = turbine.dispatchMode or "GENERATING"
         turbine.governor = governor.evaluate(memory, turbine, control, turbineContext)
     end
+    -- LuaJ 2.x can invalidate next() when removing its current key.
+    local expired = {}
     for name in pairs(memory.turbines or {}) do
-        if not present[name] then memory.turbines[name] = nil end
+        if not present[name] then expired[#expired + 1] = name end
     end
+    for _, name in ipairs(expired) do memory.turbines[name] = nil end
     return turbines
 end
 

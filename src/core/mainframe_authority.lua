@@ -27,14 +27,14 @@ function authority.observe(state, sender, message, now)
 end
 
 function authority.expire(state, now, timeout)
-    local changed = false
+    local expired = {}
     for key, peer in pairs(state.peers) do
         if (tonumber(now) or 0) - (tonumber(peer.lastSeen) or 0) > (timeout or 5) then
-            state.peers[key] = nil
-            changed = true
+            expired[#expired + 1] = key
         end
     end
-    return changed
+    for _, key in ipairs(expired) do state.peers[key] = nil end
+    return #expired > 0
 end
 
 function authority.select(state, mode)

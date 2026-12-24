@@ -17,6 +17,13 @@ Install HELIOS Core (choose Mainframe or Remote when prompted):
 wget run https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/install.lua
 ```
 
+On legacy CraftOS versions which do not support the `wget run` command, download and run separately:
+
+```lua
+wget https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/install.lua install.lua
+install.lua
+```
+
 Run the standalone read-only hardware Probe:
 
 ```lua
@@ -305,7 +312,7 @@ After HELIOS is installed, run the same inventory with `helios probe`.
 
 ### Draconic Guardian
 
-The Draconic Guardian is a separate, dedicated controller—not a normal HELIOS
+The Draconic Guardian is a separate, dedicated controllerâ€”not a normal HELIOS
 mainframe module. Its controller computer must have one local reactor-side
 component, one local output flow gate, a local wired modem/peripheral hub, and
 exactly one remote field-input flow gate. A normal HELIOS mainframe must never
@@ -510,3 +517,8 @@ Remote terminals remain read-only. The mainframe controls turbine flow limits,
 turbine inductors, verified reactor active state, and individual steam-reactor
 rods. It does not alter fluid or item port modes. Facility-level orchestration
 and additional specialized storage adapters come later.
+
+### HELIOS runtime (development)
+Run `helios runtime` to view the installed runtime capability report, or
+`runtime_probe` (standalone) before installing. See
+[Runtime Contract 1](docs/RUNTIME_API.md) for provider semantics and limitations.
