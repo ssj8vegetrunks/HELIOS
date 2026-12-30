@@ -3,6 +3,23 @@ local strings = {}
 for key, value in pairs(english.strings) do strings[key] = value end
 
 local translated = {
+    ["scram.arm"]="SCRAM GENERAL F8", ["scram.start"]="INICIAR F9",
+    ["scram.cancel"]="BLOQUEAR F8", ["scram.abort"]="ABORTAR F8",
+    ["scram.silence"]="SILENCIAR", ["scram.reset"]="ARMAR REINICIO F8",
+    ["scram.resume"]="AUTO F9", ["scram.armed"]="SCRAM ARMADO",
+    ["scram.pending"]="SCRAM EN {seconds}s - ABORTAR",
+    ["scram.progress"]="SCRAM EN CURSO",
+    ["scram.incomplete"]="SCRAM INCOMPLETO {verified}/{total}",
+    ["scram.complete"]="PLANTA PARADA {verified}/{total}",
+    ["scram.storage_fault"]="FALLO AL GUARDAR SCRAM",
+    ["scram.log_armed"]="SCRAM general armado",
+    ["scram.log_pending"]="Cuenta atras de SCRAM iniciada",
+    ["scram.log_aborted"]="SCRAM abortado",
+    ["scram.log_latched"]="SCRAM enclavado",
+    ["scram.log_complete"]="SCRAM verificado {verified}/{total}",
+        ["scram.log_progress"] = "SCRAM en curso {verified}/{total}",
+    ["scram.log_incomplete"]="SCRAM incompleto {verified}/{total}",
+    ["scram.log_reset"]="SCRAM restablecido; control automatico activo",
     ["common.online"]="EN LINEA", ["common.waiting"]="ESPERANDO", ["common.unknown"]="DESCONOCIDO",
     ["common.read_only"]="SOLO LECTURA", ["common.quit"]="Q salir", ["common.back"]="VOLVER",
     ["accessibility.title"]="ACCESIBILIDAD E IDIOMA",

@@ -161,6 +161,9 @@ function mainframe.run(config)
     local deviceName
     local sendFacility
     local dispatchGuardians
+    local masterScram = dofile("/helios/core/master_scram.lua")
+    local scramState = masterScram.new()
+    local scramTick, enforceScram
 
     local function planGeneration(powerReserve, powerDemand)
         local low = tonumber(config.control.storageLow) or 25
@@ -441,7 +444,11 @@ function mainframe.run(config)
             local types = { peripheral.getType(name) }
             for _, peripheralType in ipairs(types) do
                 if peripheralType == "speaker" then
-                    pcall(peripheral.call, name, "playSound", sound, config.alarms.volume, pitch)
+                    local ok, played=pcall(peripheral.call, name, "playSound", sound, config.alarms.volume, pitch)
+                    if (not ok or played==false) and sound=="minecraft:block.note_block.bell" then
+                        pcall(peripheral.call,name,"playNote","bell",config.alarms.volume,
+                            math.max(0,math.min(24,math.floor(12+12*math.log(pitch)/math.log(2)))))
+                    end
                     break
                 end
             end
@@ -585,17 +592,76 @@ function mainframe.run(config)
         end
     end
 
+    -- @section MASTER SCRAM
+    local function scramAllowed()
+        return authority.canControl(authorityState) and #idConflicts==0
+    end
+
+    local function scramTargets(add)
+        for _, reactor in ipairs(reactors) do add("reactor",reactor.name) end
+        for _, turbine in ipairs(turbines) do add("turbine",turbine.name) end
+        for name, category in pairs(missingDevices) do
+            if category=="reactor" or category=="turbine" then add(category,name) end
+        end
+        for nodeId, facility in pairs(facilities) do
+            if facility.facilityType=="draconic_reactor" then add("guardian",nodeId) end
+        end
+    end
+
+    local function scramSound(pitch)
+        pcall(playSound,"minecraft:block.note_block.bell",pitch)
+    end
+
+    scramTick = function()
+        local now=network.now()
+        local transition=masterScram.advance(scramState,now,scramTargets)
+        if transition=="latched" then
+            recordEvent("scram.log_latched","critical","operator")
+            scramState.lastSecond=nil
+            -- Surface the latch before potentially slow hardware read-back.
+            local previousTerminal=term.current()
+            pcall(function()
+                local info=masterScram.summary(scramState,now)
+                display.useNative();masterScram.banner(gui,language,info)
+                display.useMonitors();masterScram.banner(gui,language,info)
+            end)
+            term.redirect(previousTerminal)
+            scramSound(0.5)
+            return true
+        end
+        if scramState.phase=="pending" then
+            local second=masterScram.remaining(scramState,now)
+            if second~=scramState.lastSecond then
+                scramState.lastSecond=second; scramSound(1)
+            end
+        elseif scramState.phase=="latched" and not scramState.silenced and
+               masterScram.summary(scramState,now).status~="complete" and
+               now-(scramState.lastSound or 0)>=config.alarms.criticalRepeat then
+            scramSound(0.5); scramState.lastSound=now
+        end
+        return false
+    end
+
     -- @section TELEMETRY AND GOVERNORS
     local function pollReactors()
         authority.expire(authorityState, network.now(), 5)
         advertiseMainframe()
         advertiseFacilityCollector()
+        if masterScram.blocked(scramState) and network.now()-(scramState.lastScan or 0)>=5 then
+            pcall(rescan);scramState.lastScan=network.now()
+        end
         reactors = reactorAdapter.readAll(devices)
         watchdogYield()
         turbines = turbineAdapter.readAll(devices)
         watchdogYield()
         storages = storageAdapter.readAll(devices, config.power)
         watchdogYield()
+        scramTick()
+        if masterScram.blocked(scramState) then
+            enforceScram()
+            updateAlarm()
+            return
+        end
         if config.control.mode == "manual" then
             local failover, reserve = manualControl.shouldFailover(manualSafetyState,
                 storages,
@@ -647,6 +713,8 @@ function mainframe.run(config)
         if reactorGovernor.consumeProfileChanges(reactorGovernorMemory) then
             configStore.save(config)
         end
+        scramTick()
+        if masterScram.blocked(scramState) then enforceScram(); updateAlarm(); return end
         reactorGovernor.applyAll(reactorGovernorMemory, reactors, config.control, {
             maintenance = maintenance or manualAuthority or authorityPaused,
             now = now,
@@ -683,6 +751,8 @@ function mainframe.run(config)
         if turbineGovernor.consumeProfileChanges(governorMemory) then
             configStore.save(config)
         end
+        scramTick()
+        if masterScram.blocked(scramState) then enforceScram(); updateAlarm(); return end
         turbineGovernor.applyAll(governorMemory, turbines, config.control, {
                 maintenance = maintenance or manualAuthority or authorityPaused,
                 now = now,
@@ -813,6 +883,7 @@ function mainframe.run(config)
             showPeripheralNames = config.ui.showPeripheralNames,
             power = config.power,
             alarm = currentAlarm,
+            masterScram = masterScram.summary(scramState,network.now()),
             alarmSilenced = currentAlarm ~= nil and silencedAlarm == alarmSignature(),
             alarmVolume = config.alarms.volume,
             idConflicts = idConflicts,
@@ -945,6 +1016,58 @@ function mainframe.run(config)
         })
     end
 
+    enforceScram = function()
+        local now=network.now()
+        masterScram.beginPoll(scramState)
+        scramTargets(function(kind,name) masterScram.remember(scramState,kind,name) end)
+        local allowed=scramAllowed()
+        for _, reactor in ipairs(reactors) do
+            local verified=masterScram.stopReactor(reactor,reactorAdapter,allowed)
+            reactor.governor=nil
+            masterScram.result(scramState,"reactor",reactor.name,verified)
+            watchdogYield()
+        end
+        for _, turbine in ipairs(turbines) do
+            local verified=masterScram.stopTurbine(turbine,turbineAdapter,allowed)
+            turbine.governor=nil
+            masterScram.result(scramState,"turbine",turbine.name,verified)
+            watchdogYield()
+        end
+        for nodeId, facility in pairs(facilities) do
+            if facility.facilityType=="draconic_reactor" then
+                local online=now-(tonumber(facility.lastSeen) or 0)<=FACILITY_ONLINE_WINDOW
+                local collector=allowed and isFacilityCollector()
+                local verified,cooling=masterScram.checkGuardian(facility,scramState.guardianSentAt[nodeId],
+                    now,FACILITY_ONLINE_WINDOW,collector)
+                if not verified and collector and online and now>=(scramState.nextSend[nodeId] or 0) then
+                    local ok,sent,outgoing=pcall(scramFacility,nodeId)
+                    if ok and sent and not scramState.guardianSentAt[nodeId] then
+                        scramState.guardianSentAt[nodeId]=outgoing and outgoing.sentAt or network.now()
+                    end
+                    scramState.nextSend[nodeId]=now+5
+                end
+                masterScram.result(scramState,"guardian",nodeId,verified,cooling and "progress" or nil)
+            end
+        end
+        scramState.polled=true
+        local info=masterScram.summary(scramState,now)
+        local signature=info.status..":"..info.verified..":"..info.total
+        if scramState.lastResult~=signature then
+            if info.status~="complete" then scramState.silenced=false end
+            local unconfirmed={}
+            for key in pairs(scramState.targets) do
+                if not scramState.results[key] or not scramState.results[key].verified then
+                    unconfirmed[#unconfirmed+1]=key
+                end
+            end
+            table.sort(unconfirmed)
+            recordEvent("scram.log_"..info.status,info.status=="complete" and "info" or "critical","operator",
+                {verified=info.verified,total=info.total},unconfirmed)
+            scramState.lastResult=signature
+        end
+        scramTick()
+    end
+
     local function handleFacility(sender, message)
         if not network.accept(facilityProtocol.rednetProtocol, message) then return false end
         local accepted, clean = facilityProtocol.acceptSequence(facilityTracker, message)
@@ -971,6 +1094,7 @@ function mainframe.run(config)
             capabilities = clean.payload.capabilities or previous.capabilities,
             uiProfile = clean.payload.uiProfile or previous.uiProfile,
             telemetry = clean.kind == "telemetry" and clean.payload or previous.telemetry,
+            scramTelemetryAt = clean.kind == "telemetry" and clean.sentAt or previous.scramTelemetryAt,
             lastSeen = network.now(),
             commandDesiredKey = previous.commandDesiredKey,
             commandRevision = previous.commandRevision,
@@ -2896,7 +3020,70 @@ function mainframe.run(config)
         local buttons = {}
         local customState, customButtons, customManifest = {}, {}, nil
         local customRenderer
-
+        local scramButtons, monitorScramButtons = {}, {}
+        local scramTimer = scramState.phase~="normal" and os.startTimer(1) or nil
+        local function scramOverlay()
+            local info=masterScram.summary(scramState,network.now())
+            masterScram.banner(gui,language,info)
+            return masterScram.toolbar(gui,language,info,scramAllowed())
+        end
+        local function scramAction(action)
+            local now=network.now()
+            if action=="arm" and scramAllowed() and masterScram.arm(scramState,now) then
+                recordEvent("scram.log_armed","warning","operator")
+            elseif action=="start" and scramAllowed() and masterScram.start(scramState,now) then
+                recordEvent("scram.log_pending","warning","operator")
+            elseif action=="abort" and masterScram.abort(scramState,now) then
+                recordEvent("scram.log_aborted","info","operator")
+                playSound("minecraft:block.note_block.pling",1.5)
+            elseif action=="silence" then
+                scramState.silenced=true
+            elseif action=="reset" and scramAllowed() then
+                masterScram.armReset(scramState,now)
+            elseif action=="resume" and scramAllowed() then
+                rescan()
+                pollReactors()
+                if scramAllowed() and scramState.resetUntil and
+                   masterScram.summary(scramState,network.now()).status=="complete" then
+                    returnToAutomatic(tr("scram.log_reset"),false)
+                    if configStore.save(config) and masterScram.resume(scramState,network.now()) then
+                        governorMemory=turbineGovernor.new()
+                        reactorGovernorMemory=reactorGovernor.new()
+                        for _,facility in pairs(facilities) do
+                            facility.commandDesiredKey=nil
+                        end
+                        recordEvent("scram.log_reset","warning","operator")
+                    end
+                end
+            end
+            if scramTick() then pcall(rescan);pollReactors() end
+            broadcastSnapshots()
+            if scramState.phase~="normal" and not scramTimer then scramTimer=os.startTimer(1) end
+        end
+        local function scramInput(event,value,x,y)
+            local active=scramState.phase~="normal"
+            if event=="key" then
+                if value==keys.f8 then
+                    if not active then scramAction("arm")
+                    elseif scramState.phase=="armed" or scramState.phase=="pending" then scramAction("abort")
+                    elseif scramState.phase=="latched" then scramAction("reset") end
+                    return true
+                elseif value==keys.f9 and active then
+                    if scramState.phase=="armed" then scramAction("start")
+                    elseif scramState.phase=="latched" then scramAction("resume") end
+                    return true
+                elseif active and (value==keys.a or value==keys.q) then return true end
+            elseif event=="mouse_click" or event=="monitor_touch" then
+                local hitboxes=event=="monitor_touch" and monitorScramButtons or scramButtons
+                for action,button in pairs(hitboxes) do
+                    if gui.hit(button,x,y) then scramAction(action);return true end
+                end
+                if active and y==3 then return true end
+                if active and event=="monitor_touch" and customRenderer and gui.hit(customButtons.advanced,x,y) then return true end
+                if active and gui.hit(buttons.advanced,x,y) then return true end
+            end
+            return false
+        end
         local function displayedReactors()
             local result = {}
             for _, reactor in ipairs(reactors) do result[#result + 1] = reactor end
@@ -3183,25 +3370,42 @@ function mainframe.run(config)
             if customRenderer then
                 display.useNative()
                 draw()
+                scramButtons=scramOverlay()
                 display.useMonitors()
                 local ok, rendered = pcall(customRenderer.render, snapshotFor("all"), customState, {
                     gui = gui, powerFormat = powerFormat, allowEmergency = true, i18n = language,
                     accessibility = accessibility, accessibilityConfig = config,
                 })
                 if ok then customButtons = rendered or {} else customRenderer = nil end
+                monitorScramButtons=scramOverlay()
                 display.useNative()
             else
                 display.useMirrored()
                 draw()
+                scramButtons=scramOverlay()
+                monitorScramButtons=scramButtons
                 display.useNative()
             end
-            local event, value, message, protocol = os.pullEvent()
+            local event, value, message, protocol = os.pullEventRaw()
+            if event=="terminate" and scramState.phase=="normal" then error("Terminated",0) end
             local touchX, touchY = ui.eventPoint(event, value, message, protocol)
-            if (event == "monitor_touch" or event == "key") and customRenderer then
+            local committed=scramTick()
+            if committed then
+                pcall(rescan)
+                pollReactors()
+                broadcastSnapshots()
+            end
+            if event=="timer" and value==scramTimer then
+                scramTimer=nil
+                if scramState.phase~="normal" then scramTimer=os.startTimer(1) end
+                broadcastSnapshots()
+            end
+            local scramHandled=(committed and (event=="key" or event=="mouse_click" or event=="monitor_touch")) or scramInput(event,value,touchX,touchY)
+            if not scramHandled and (event == "monitor_touch" or event == "key") and customRenderer then
                 local handled, action = pcall(customRenderer.handle, customState, customButtons,
                     event, value, message, protocol, { eventPoint = ui.eventPoint, hit = gui.hit })
                 if not handled then customRenderer = nil
-                elseif action == "advanced" then display.useMirrored(); return "advanced" end
+                elseif action == "advanced" and scramState.phase=="normal" then display.useMirrored(); return "advanced" end
                 if action == "refresh_facilities" then
                     customState.facilityRefreshRemoved = refreshFacilities()
                 end
@@ -3210,7 +3414,9 @@ function mainframe.run(config)
                 end
                 if event == "monitor_touch" then touchX, touchY = nil, nil end
             end
-            if event == "key" and value == keys.q then display.useMirrored(); return "quit"
+            if scramHandled then
+                -- The SCRAM toolbar consumed this input; never pass it to the old GUI.
+            elseif event == "key" and value == keys.q then display.useMirrored(); return "quit"
             elseif event == "key" and value == keys.v then page = "reactors"
             elseif event == "key" and value == keys.g then page = "turbines"
             elseif event == "key" and value == keys.e then page = "storage"
@@ -3219,7 +3425,7 @@ function mainframe.run(config)
             elseif gui.hit(buttons.reactors, touchX, touchY) then page = "reactors"
             elseif gui.hit(buttons.turbines, touchX, touchY) then page = "turbines"
             elseif gui.hit(buttons.storage, touchX, touchY) then page = "storage"
-            elseif gui.hit(buttons.advanced, touchX, touchY) then display.useMirrored(); return "advanced"
+            elseif gui.hit(buttons.advanced, touchX, touchY) and scramState.phase=="normal" then display.useMirrored(); return "advanced"
             elseif gui.hit(buttons.scram, touchX, touchY) and
                    currentAlarm and currentAlarm.facilityNodeId then
                 scramFacility(currentAlarm.facilityNodeId)
@@ -3260,7 +3466,7 @@ function mainframe.run(config)
             elseif event == "rednet_message" then
                 handleNetwork(value, message, protocol)
             elseif event == "peripheral" or event == "peripheral_detach" then
-                if maintenance or config.discovery.defaultMode == "manual" then registryStale = true else rescan() end
+                if not masterScram.blocked(scramState) and (maintenance or config.discovery.defaultMode == "manual") then registryStale = true else rescan() end
                 reloadCustomRenderer()
             elseif event == "term_resize" or event == "monitor_resize" then
                 reloadCustomRenderer()

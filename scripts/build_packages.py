@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "packages" / "manifest.json"
-VERSION = "1.6.0-alpha.63"
+VERSION = "1.6.0-alpha.64"
 DOFILE = re.compile(r'dofile\(\s*["\']/helios/(?P<path>[^"\']+\.lua)["\']\s*\)')
 
 
@@ -45,7 +45,7 @@ PACKAGES = {
         "required": ["core", "official_hardware"],
         "files": [
             "src/core/boot.lua", "src/core/display.lua", "src/core/facility_protocol.lua",
-            "src/core/gui.lua", "src/core/gui_loader.lua", "src/core/mainframe_authority.lua",
+            "src/core/gui.lua", "src/core/gui_loader.lua", "src/core/mainframe_authority.lua", "src/core/master_scram.lua",
             "src/core/module_loader.lua", "src/core/module_manager.lua", "src/core/network.lua",
             "src/core/network_security.lua", "src/core/ui.lua",
             "src/core/ui_contract.lua", "src/mainframe/device_registry.lua", "src/mainframe/main.lua",
@@ -59,7 +59,7 @@ PACKAGES = {
         "required": ["core"],
         "files": [
             "src/core/boot.lua", "src/core/display.lua", "src/core/gui.lua",
-            "src/core/gui_loader.lua", "src/core/network.lua", "src/core/network_security.lua",
+            "src/core/gui_loader.lua", "src/core/network.lua", "src/core/network_security.lua", "src/core/master_scram.lua",
             "src/core/ui.lua", "src/core/ui_contract.lua",
             "src/terminal/main.lua",
         ],

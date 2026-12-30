@@ -51,3 +51,52 @@ Include:
 
 Never publish world files, server addresses, passwords, tokens, or private
 network information with a report.
+
+## Master SCRAM (development preview)
+
+Master SCRAM is available on the mainframe graphical view (including the core
+toolbar drawn over custom monitor GUIs). F8 arms the control and F9 starts a
+five-second abort window. The two touch targets are deliberately separated.
+F8 or the ABORT touch target cancels before the deadline; arming without
+confirmation expires after 15 seconds. Maintenance is independent. The existing
+individual Guardian emergency command is never subject to this countdown.
+
+After expiry, HELIOS persists the latch and discovered target identities in
+`/helios/data/master-scram` before dispatching shutdown. The mainframe bypasses
+automatic and manual governor dispatch while latched. Existing adapter
+read-back verifies ordinary reactors and turbines (zero turbine flow limit and
+inactive). Storage and telemetry remain online; Guardians retain responsibility
+for containment and safe cooling. No Guardian is marked stopped until fresh
+post-command telemetry confirms OFF, a cold/offline reactor and a persisted
+shutdown intent. Upgrade Guardian and Mainframe together for this feature.
+A missing device or failed storage checkpoint must not be reported as complete.
+
+The reset is a second guarded operation: F8 arms reset after every known target
+has been verified; F9 explicitly resumes automatic operation. Touch RESET and
+RESUME are separate locations. A missing or permanently retired facility will
+remain unconfirmed; there is intentionally no force-reset bypass in this
+preview. Restore communication or use a disposable test world for that case.
+The mainframe advanced/manual controls and normal UI exit are unavailable
+while the SCRAM sequence is active. Rebooting during the abort window cancels
+the uncommitted request; rebooting after latching retains the shutdown.
+
+### Test matrix (StoneBlock and ATM10)
+
+- Arm; wait 15 seconds: the control locks again, without stopping anything.
+- Arm and initiate; abort before five seconds: normal dispatch continues.
+- Arm and initiate; allow expiry: verify reactor/turbine stop and storage remains.
+- Test the second touch location with keyboard F8/F9 and monitor touch.
+- Disconnect a controlled device just before/after expiry; confirm it is
+  unverified, reattach it and verify that it is stopped without restarting.
+- Reboot a latched mainframe: verify no governor activation during boot.
+- Test a commissioned Guardian; confirm safe cooling, fresh OFF telemetry,
+  and no restoration of an older remote generation request on reboot.
+- Test a speaker, no speaker and disabled audible alerts; countdown tones,
+  persistent visual indication, and alarm acknowledgment must behave correctly.
+- Test every installed language and both native/monitor views.
+- Verify a remote viewing terminal shows SCRAM status but never control buttons.
+- Test a monitor-only mainframe or duplicate-ID conflict: no actuator authority.
+- Once all targets are verified, arm RESET and deliberately RESUME automatic.
+
+The Event Viewer, when installed and enabled, records transitions and
+unconfirmed target names. Run `tests/master_scram.lua` before any release.

@@ -17,7 +17,7 @@ for _, bad in ipairs({"[1,]","{","{\"x\":1,\"x\":2}","01","1e","true false","\"\
     check(not pcall(compat.decodeJSON,bad),"accepted invalid JSON: " .. bad)
 end
 local packages = compat.decodeJSON(read("packages/manifest.json"))
-check(packages.core_version == "1.6.0-alpha.63" and #packages.packages.core.files > 0,"package manifest")
+check(packages.core_version == "1.6.0-alpha.64" and #packages.packages.core.files > 0,"package manifest")
 local modules = compat.decodeJSON(read("module-pack/manifest.json"))
 check(modules.schema_version == 1 and #modules.modules > 0,"module manifest")
 check(compat.hasType("speaker_0","speaker") and not compat.hasType("speaker_0","monitor") and not compat.hasType("absent","speaker"),"legacy peripheral types")

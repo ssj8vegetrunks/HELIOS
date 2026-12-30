@@ -1,7 +1,7 @@
 -- HELIOS modular bootstrap installer
 -- Downloads only the Core, role, and optional packages selected for this computer.
 
-local VERSION = "1.6.0-alpha.63"
+local VERSION = "1.6.0-alpha.64"
 local REPOSITORY = "ssj8vegetrunks/HELIOS"
 local argument = (...)
 local runtimeOnly = argument == "runtime"

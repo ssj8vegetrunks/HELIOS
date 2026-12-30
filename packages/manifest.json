@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "core_version": "1.6.0-alpha.63",
+  "core_version": "1.6.0-alpha.64",
   "packages": {
     "runtime": {
       "kind": "runtime",
@@ -59,7 +59,7 @@
         {
           "source": "src/lang/en_us.lua",
           "path": "lang/en_us.lua",
-          "bytes": 18859
+          "bytes": 20018
         }
       ]
     },
@@ -102,6 +102,11 @@
           "bytes": 2150
         },
         {
+          "source": "src/core/master_scram.lua",
+          "path": "core/master_scram.lua",
+          "bytes": 8037
+        },
+        {
           "source": "src/core/module_loader.lua",
           "path": "core/module_loader.lua",
           "bytes": 5307
@@ -139,7 +144,7 @@
         {
           "source": "src/mainframe/main.lua",
           "path": "mainframe/main.lua",
-          "bytes": 181016
+          "bytes": 191755
         },
         {
           "source": "src/mainframe/manual_control.lua",
@@ -196,6 +201,11 @@
           "bytes": 5399
         },
         {
+          "source": "src/core/master_scram.lua",
+          "path": "core/master_scram.lua",
+          "bytes": 8037
+        },
+        {
           "source": "src/core/ui.lua",
           "path": "core/ui.lua",
           "bytes": 5075
@@ -208,7 +218,7 @@
         {
           "source": "src/terminal/main.lua",
           "path": "terminal/main.lua",
-          "bytes": 32862
+          "bytes": 33081
         }
       ]
     },
@@ -242,7 +252,7 @@
         {
           "source": "draconic_guardian.lua",
           "path": "draconic/controller.lua",
-          "bytes": 151343
+          "bytes": 152080
         }
       ]
     },
@@ -280,7 +290,7 @@
         {
           "source": "module-pack/manifest.json",
           "path": "modules/manifest.json",
-          "bytes": 2163
+          "bytes": 2181
         },
         {
           "source": "module-pack/extreme_reactors/reactor_adapter.lua",
@@ -326,7 +336,7 @@
         {
           "source": "src/gui/control-room/manifest.lua",
           "path": "gui/control-room/manifest.lua",
-          "bytes": 1172
+          "bytes": 1190
         },
         {
           "source": "src/gui/control-room/renderer.lua",
@@ -355,7 +365,7 @@
         {
           "source": "src/lang/de_de.lua",
           "path": "lang/de_de.lua",
-          "bytes": 19076
+          "bytes": 20246
         }
       ]
     },
@@ -367,7 +377,7 @@
         {
           "source": "src/lang/en_pi.lua",
           "path": "lang/en_pi.lua",
-          "bytes": 18745
+          "bytes": 19862
         }
       ]
     },
@@ -379,7 +389,7 @@
         {
           "source": "src/lang/es_es.lua",
           "path": "lang/es_es.lua",
-          "bytes": 18092
+          "bytes": 19109
         }
       ]
     },
@@ -391,7 +401,7 @@
         {
           "source": "src/lang/fr_ca.lua",
           "path": "lang/fr_ca.lua",
-          "bytes": 19652
+          "bytes": 20790
         }
       ]
     }

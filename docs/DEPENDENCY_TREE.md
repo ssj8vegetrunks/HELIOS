@@ -6,7 +6,8 @@ Package dependencies are authoritative in `packages/manifest.json`; file depende
 
 ## Package dependencies
 
-- `core` → none
+- `runtime` → none
+- `core` → `runtime`
 - `mainframe` → `core`, `official_hardware`
 - `terminal` → `core`
 - `guardian` → `core`
@@ -25,8 +26,9 @@ Package dependencies are authoritative in `packages/manifest.json`; file depende
 - `core/accessibility.lua` → none detected
 - `core/boot.lua` → none detected
 - `core/calculations.lua` → none detected
+- `core/compat.lua` → `runtime/platform.lua`
 - `core/config.lua` → none detected
-- `core/display.lua` → none detected
+- `core/display.lua` → `core/compat.lua`
 - `core/event_log.lua` → none detected
 - `core/facility_protocol.lua` → none detected
 - `core/gui.lua` → `core/calculations.lua`
@@ -34,10 +36,11 @@ Package dependencies are authoritative in `packages/manifest.json`; file depende
 - `core/i18n.lua` → none detected
 - `core/log_viewer.lua` → `core/event_log.lua`, `core/i18n.lua`
 - `core/mainframe_authority.lua` → none detected
-- `core/module_loader.lua` → none detected
-- `core/module_manager.lua` → none detected
+- `core/master_scram.lua` → none detected
+- `core/module_loader.lua` → `core/compat.lua`
+- `core/module_manager.lua` → `core/compat.lua`, `core/config.lua`
 - `core/network.lua` → none detected
-- `core/network_security.lua` → none detected
+- `core/network_security.lua` → `runtime/platform.lua`
 - `core/power_format.lua` → none detected
 - `core/ui.lua` → none detected
 - `core/ui_contract.lua` → none detected
@@ -46,14 +49,14 @@ Package dependencies are authoritative in `packages/manifest.json`; file depende
 - `draconic/profiler_engine.lua` → `core/calculations.lua`
 - `gui/control-room/manifest.lua` → none detected
 - `gui/control-room/renderer.lua` → `core/calculations.lua`
-- `helios.lua` → `core/accessibility.lua`, `core/config.lua`, `core/event_log.lua`, `core/gui_loader.lua`, `core/i18n.lua`, `core/log_viewer.lua`, `core/module_loader.lua`, `core/module_manager.lua`, `core/network_security.lua`, `core/power_format.lua`, `draconic/controller.lua`, `draconic/profiler.lua`, `mainframe/device_registry.lua`, `mainframe/main.lua`, `terminal/main.lua`, `tools/discovery_probe.lua`
+- `helios.lua` → `core/accessibility.lua`, `core/config.lua`, `core/event_log.lua`, `core/gui_loader.lua`, `core/i18n.lua`, `core/log_viewer.lua`, `core/module_loader.lua`, `core/module_manager.lua`, `core/network_security.lua`, `core/power_format.lua`, `draconic/controller.lua`, `draconic/profiler.lua`, `mainframe/device_registry.lua`, `mainframe/main.lua`, `runtime/platform.lua`, `terminal/main.lua`, `tools/discovery_probe.lua`
 - `lang/de_de.lua` → none detected
 - `lang/en_pi.lua` → none detected
 - `lang/en_us.lua` → none detected
 - `lang/es_es.lua` → `lang/en_us.lua`
 - `lang/fr_ca.lua` → none detected
 - `mainframe/device_registry.lua` → none detected
-- `mainframe/main.lua` → `core/accessibility.lua`, `core/boot.lua`, `core/config.lua`, `core/display.lua`, `core/facility_protocol.lua`, `core/gui.lua`, `core/gui_loader.lua`, `core/i18n.lua`, `core/log_viewer.lua`, `core/mainframe_authority.lua`, `core/module_loader.lua`, `core/network.lua`, `core/network_security.lua`, `core/power_format.lua`, `core/ui.lua`, `core/ui_contract.lua`, `mainframe/device_registry.lua`, `mainframe/manual_control.lua`, `mainframe/reactor_governor.lua`, `mainframe/turbine_governor.lua`
+- `mainframe/main.lua` → `core/accessibility.lua`, `core/boot.lua`, `core/compat.lua`, `core/config.lua`, `core/display.lua`, `core/facility_protocol.lua`, `core/gui.lua`, `core/gui_loader.lua`, `core/i18n.lua`, `core/log_viewer.lua`, `core/mainframe_authority.lua`, `core/master_scram.lua`, `core/module_loader.lua`, `core/network.lua`, `core/network_security.lua`, `core/power_format.lua`, `core/ui.lua`, `core/ui_contract.lua`, `mainframe/device_registry.lua`, `mainframe/manual_control.lua`, `mainframe/reactor_governor.lua`, `mainframe/turbine_governor.lua`
 - `mainframe/manual_control.lua` → none detected
 - `mainframe/reactor_governor.lua` → `core/calculations.lua`
 - `mainframe/turbine_governor.lua` → `core/calculations.lua`
@@ -61,7 +64,8 @@ Package dependencies are authoritative in `packages/manifest.json`; file depende
 - `modules/extreme_reactors/turbine_adapter.lua` → `core/calculations.lua`
 - `modules/manifest.json` → none detected
 - `modules/universal_energy/storage_adapter.lua` → `core/calculations.lua`, `core/power_format.lua`
-- `terminal/main.lua` → `core/accessibility.lua`, `core/boot.lua`, `core/config.lua`, `core/display.lua`, `core/gui.lua`, `core/gui_loader.lua`, `core/i18n.lua`, `core/network.lua`, `core/power_format.lua`, `core/ui.lua`
+- `runtime/platform.lua` → none detected
+- `terminal/main.lua` → `core/accessibility.lua`, `core/boot.lua`, `core/compat.lua`, `core/config.lua`, `core/display.lua`, `core/gui.lua`, `core/gui_loader.lua`, `core/i18n.lua`, `core/master_scram.lua`, `core/network.lua`, `core/power_format.lua`, `core/ui.lua`
 - `tools/discovery_probe.lua` → none detected
 
 ## Reverse dependencies / blast radius
@@ -69,7 +73,8 @@ Package dependencies are authoritative in `packages/manifest.json`; file depende
 - `core/accessibility.lua` ← `draconic/profiler.lua`, `helios.lua`, `mainframe/main.lua`, `terminal/main.lua`
 - `core/boot.lua` ← `draconic/controller.lua`, `mainframe/main.lua`, `terminal/main.lua`
 - `core/calculations.lua` ← `core/gui.lua`, `draconic/profiler_engine.lua`, `gui/control-room/renderer.lua`, `mainframe/reactor_governor.lua`, `mainframe/turbine_governor.lua`, `modules/extreme_reactors/reactor_adapter.lua`, `modules/extreme_reactors/turbine_adapter.lua`, `modules/universal_energy/storage_adapter.lua`
-- `core/config.lua` ← `draconic/controller.lua`, `helios.lua`, `mainframe/main.lua`, `terminal/main.lua`
+- `core/compat.lua` ← `core/display.lua`, `core/module_loader.lua`, `core/module_manager.lua`, `mainframe/main.lua`, `terminal/main.lua`
+- `core/config.lua` ← `core/module_manager.lua`, `draconic/controller.lua`, `helios.lua`, `mainframe/main.lua`, `terminal/main.lua`
 - `core/display.lua` ← `mainframe/main.lua`, `terminal/main.lua`
 - `core/event_log.lua` ← `core/log_viewer.lua`, `helios.lua`
 - `core/facility_protocol.lua` ← `mainframe/main.lua`
@@ -78,6 +83,7 @@ Package dependencies are authoritative in `packages/manifest.json`; file depende
 - `core/i18n.lua` ← `core/log_viewer.lua`, `draconic/controller.lua`, `draconic/profiler.lua`, `helios.lua`, `mainframe/main.lua`, `terminal/main.lua`
 - `core/log_viewer.lua` ← `helios.lua`, `mainframe/main.lua`
 - `core/mainframe_authority.lua` ← `mainframe/main.lua`
+- `core/master_scram.lua` ← `mainframe/main.lua`, `terminal/main.lua`
 - `core/module_loader.lua` ← `helios.lua`, `mainframe/main.lua`
 - `core/module_manager.lua` ← `helios.lua`
 - `core/network.lua` ← `mainframe/main.lua`, `terminal/main.lua`
@@ -105,5 +111,6 @@ Package dependencies are authoritative in `packages/manifest.json`; file depende
 - `modules/extreme_reactors/turbine_adapter.lua` ← none detected
 - `modules/manifest.json` ← none detected
 - `modules/universal_energy/storage_adapter.lua` ← none detected
+- `runtime/platform.lua` ← `core/compat.lua`, `core/network_security.lua`, `helios.lua`
 - `terminal/main.lua` ← `helios.lua`
 - `tools/discovery_probe.lua` ← `helios.lua`

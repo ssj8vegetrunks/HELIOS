@@ -1,4 +1,4 @@
--- HELIOS Draconic Guardian v1.2.0-alpha.51f
+-- HELIOS Draconic Guardian v1.2.0-alpha.51g
 -- Dedicated local Draconic controller. Never install this on the normal
 -- HELIOS modem bus: it owns exactly one reactor component and its two gates.
 
@@ -47,7 +47,7 @@ local SAFETY_LOW_FIELD, SAFETY_HIGH_TEMP = 35, 7750
 local SHUTDOWN_FIELD_EMERGENCY, SHUTDOWN_FIELD_TARGET = 50, 90
 local MANUAL_GATE_FINE_STEP, MANUAL_GATE_SMALL_STEP = 1000, 10000
 local MANUAL_GATE_STEP, MANUAL_GATE_LARGE_STEP = 100000, 1000000
-local GUARDIAN_VERSION = "1.2.0-alpha.51f"
+local GUARDIAN_VERSION = "1.2.0-alpha.51g"
 local EFFICIENCY_THERMAL_STRIKES, EFFICIENCY_THERMAL_COOLDOWN = 3, 15*60
 local EFFICIENCY_THERMAL_TOLERANCES = {.25,.5,1,2}
 local PROFILER_REQUEST_CHANNEL, PROFILER_TELEMETRY_CHANNEL = 43120, 43121
@@ -1686,10 +1686,17 @@ local function act(choice,d)
     local fuel=pct((tonumber(r.maxFuelConversion) or 0)-(tonumber(r.fuelConversion) or 0),r.maxFuelConversion) or 0
     if (status=="cold" or status=="offline") and fuel>REFUEL_VERIFY_FUEL then resetAfterRefuel(controls);save(controls)
     else controls.message=string.format("REFUEL NOT VERIFIED: reactor must be cold with more than %d%% fuel (now %.1f%%)",REFUEL_VERIFY_FUEL,fuel) end
+  elseif choice=="SAFE SHUTDOWN" then
+    controls.request="OFF";controls.initialRequested=false;controls.startActivated=false
+    controls.commissioning=false;controls.recovery=false
+    -- An accepted remote generation mailbox must never be restored after a SCRAM.
+    controls.remoteTarget=nil;controls.remoteLevel=nil;controls.remoteApplied=nil;controls.remotePrimed=nil
+    controls.message="Operator safe shutdown requested"
+    controls.scramPersisted=save(controls)==true
   elseif controls.refuelMaintenance then controls.message="REFUEL MAINTENANCE LOCK: complete physical refueling before other commands"
   elseif (choice=="AUTO COMMISSION" or choice=="RECALIBRATE CEILING") and controls.gatesOwned then beginCalibration()
   elseif choice=="INITIALIZE & ACTIVATE" and controls.gatesOwned then controls.safetyRecovery=nil;controls.safetyLockout=false;controls.lastSafetyTrip=nil;controls.initialRequested=true;controls.startActivated=false;controls.message="Initial start requested by operator"
-  elseif choice=="SAFE SHUTDOWN" then controls.request="OFF";controls.initialRequested=false;controls.startActivated=false;controls.message="Operator safe shutdown requested"
+
   elseif choice=="LANGUAGE" and type(guardianConfig)=="table" then
     local available={};local ok,module=pcall(dofile,"/helios/core/i18n.lua")
     if ok and type(module.available)=="function" then for _,pack in ipairs(module.available()) do available[#available+1]=pack.id end end
@@ -1916,6 +1923,7 @@ local function facilityWorker()
       fieldGate=tonumber(data and data.inputSet),exportGate=tonumber(data and data.outputSet),
       fieldInput=tonumber(data and data.inputFlow),exportFlow=tonumber(data and data.outputFlow),
       mode=controls.mode,request=controls.request,commissioned=controls.commissioned==true,
+      scramPersisted=controls.scramPersisted==true,
       manualEfficiencyEnabled=controls.manualEfficiencyEnabled==true,
       manualEfficiencyStatus=controls.efficiencyStatus,manualEfficiencyProfile=controls.efficiencyProfile,
       maintenanceMode=controls.refuelMaintenance==true,maintenanceType=controls.refuelMaintenance and "refuel" or nil,
@@ -2034,7 +2042,11 @@ local function facilityWorker()
                message.payload.targetNodeId==facilityIdentity.nodeId and
                message.payload.action=="scram" then
           actions={"SAFE SHUTDOWN"}
+          controls.request="OFF";controls.initialRequested=false;controls.startActivated=false
+          controls.commissioning=false;controls.recovery=false
+          controls.remoteTarget=nil;controls.remoteLevel=nil;controls.remoteApplied=nil;controls.remotePrimed=nil
           controls.message="REMOTE SCRAM REQUEST ACCEPTED FROM "..string.upper(role)
+          controls.scramPersisted=save(controls)==true
           send("status",{
             siteId=facilitySiteId,commandMessageId=message.messageId,
             action="scram",status="accepted",
@@ -2075,6 +2087,7 @@ local function profilerWorker()
       fieldInput=tonumber(data and data.inputFlow),fieldGate=tonumber(data and data.inputSet),
       exportFlow=tonumber(data and data.outputFlow),exportGate=tonumber(data and data.outputSet),
       mode=controls.mode,request=controls.request,commissioned=controls.commissioned==true,
+      scramPersisted=controls.scramPersisted==true,
       manualEfficiencyEnabled=controls.manualEfficiencyEnabled==true,
       manualEfficiencyStatus=controls.efficiencyStatus,manualEfficiencyProfile=controls.efficiencyProfile,
       ratedOutput=tonumber(controls.rated),guardianMessage=tostring(controls.message or ""),

@@ -13,7 +13,9 @@ control, and read-only facility telemetry for a HELIOS Mainframe.
 
 Install HELIOS Core (choose Mainframe or Remote when prompted).
 
-**Alpha 63 / Runtime 1.0.0-alpha.3:** the installer selects native or bundled
+**Alpha 64 / Runtime 1.0.0-alpha.3 (Master SCRAM test build):** This update adds a plant-wide latched emergency shutdown with a five-second abort window. Update Mainframe, Guardian and Remote Terminal together; see [the SCRAM testing guide](docs/TESTING.md#master-scram-development-preview). In-game validation is pending.
+
+**Alpha 63 compatibility baseline:** the installer selects native or bundled
 capabilities instead of requiring a separate legacy build. GitHub-based
 installation and startup have been tested on StoneBlock (Minecraft 1.12.2,
 ComputerCraft 1.80pr1) and ATM10 v7.2 (Minecraft 1.21.1, CC:Tweaked).
@@ -29,8 +31,8 @@ wget run https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-
 On legacy CraftOS versions which do not support the `wget run` command, download and run separately:
 
 ```lua
-wget https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/install.lua helios-install63
-helios-install63
+wget https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/testing/public-alpha/install.lua helios-install64
+helios-install64
 ```
 
 Run the standalone read-only hardware Probe:

@@ -18,6 +18,7 @@ function terminal.run(config)
     local function tv(value) return language.value(value) end
     local gui = dofile("/helios/core/gui.lua")
     gui.configure(config)
+    local masterScram = dofile("/helios/core/master_scram.lua")
     local guiLoader = dofile("/helios/core/gui_loader.lua")
     local configStore = dofile("/helios/core/config.lua")
     local network = dofile("/helios/core/network.lua")
@@ -520,6 +521,9 @@ function terminal.run(config)
             if ok then customButtons = result or {} else customRenderer = nil; renderGraphical() end
         else
             renderGraphical()
+        end
+        if snapshot and snapshot.masterScram and statusLine()=="ONLINE" then
+            masterScram.banner(gui,language,snapshot.masterScram)
         end
     end
 
