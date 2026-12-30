@@ -13,14 +13,22 @@ local function methodSet(methods)
 end
 
 local function classify(name, types, methods)
-    if contains(name, "turbine") then return "turbine" end
-    if contains(name, "reactor") then return "reactor" end
+    -- A Draconic Evolution reactor must never enter the ordinary reactor
+    -- adapter path.  Its controller and injector can both expose the same
+    -- peripheral type through a modem, so the mainframe cannot safely infer
+    -- which side is safe to operate.  Only the directly-wired Guardian may
+    -- validate it; the mainframe receives telemetry from that Guardian later.
+    for _, peripheralType in ipairs(types) do
+        if contains(peripheralType, "draconic_reactor") then return "draconic" end
+    end
     for _, peripheralType in ipairs(types) do
         if contains(peripheralType, "turbine") then return "turbine" end
     end
+    if contains(name, "turbine") then return "turbine" end
     for _, peripheralType in ipairs(types) do
         if contains(peripheralType, "reactor") then return "reactor" end
     end
+    if contains(name, "reactor") then return "reactor" end
     for _, peripheralType in ipairs(types) do
         if peripheralType == "monitor" then return "monitor" end
         if peripheralType == "modem" then return "modem" end
@@ -40,6 +48,7 @@ local function classify(name, types, methods)
 
     local energyReader =
         (available.getEnergyStored and available.getMaxEnergyStored) or
+        (available.getEnergy and available.getMaxEnergy) or
         (available.getEnergy and available.getEnergyCapacity) or
         (available.getStoredEnergy and available.getEnergyCapacity) or
         (available.getStored and available.getCapacity)
@@ -53,7 +62,7 @@ function registry.scan()
     local names = peripheral.getNames()
     table.sort(names)
 
-    for _, name in ipairs(names) do
+    for index, name in ipairs(names) do
         local types = { peripheral.getType(name) }
         local methods = peripheral.getMethods(name) or {}
         table.sort(types)
@@ -64,6 +73,7 @@ function registry.scan()
             methods = methods,
             category = classify(name, types, methods),
         }
+        if index % 16 == 0 and type(sleep) == "function" then sleep(0) end
     end
     return devices
 end
@@ -81,7 +91,8 @@ function registry.save(devices)
 end
 
 function registry.countByCategory(devices)
-    local counts = { reactor = 0, turbine = 0, battery = 0, monitor = 0, modem = 0, unknown = 0 }
+    local counts = { reactor = 0, turbine = 0, battery = 0, draconic = 0,
+        monitor = 0, modem = 0, unknown = 0 }
     for _, device in ipairs(devices) do
         counts[device.category] = (counts[device.category] or 0) + 1
     end

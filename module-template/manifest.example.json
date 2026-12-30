@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "pack": {
+    "id": "developer_name",
+    "name": "Developer HELIOS Modules",
+    "version": "0.1.0-alpha.1"
+  },
+  "compatible_core_versions": [
+    "1.6.0-alpha.4",
+    "1.6.0-alpha.5",
+    "1.6.0-alpha.6",
+    "1.6.0-alpha.7",
+    "1.6.0-alpha.8",
+    "1.6.0-alpha.9",
+    "1.6.0-alpha.10",
+    "1.6.0-alpha.11",
+    "1.6.0-alpha.12",
+    "1.6.0-alpha.13",
+    "1.6.0-alpha.14",
+    "1.6.0-alpha.15",
+    "1.6.0-alpha.16"
+  ],
+  "modules": [
+    {
+      "id": "example_device",
+      "name": "Example Device",
+      "version": "0.1.0-alpha.1",
+      "provides": [
+        {
+          "capability": "example_telemetry_adapter",
+          "path": "example_device/example_adapter.lua"
+        }
+      ]
+    }
+  ]
+}

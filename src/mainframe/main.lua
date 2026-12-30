@@ -1,11 +1,75 @@
 local mainframe = {}
+local compat = dofile("/helios/core/compat.lua")
 
 -- @section STARTUP AND RUNTIME STATE
 function mainframe.run(config)
+    -- Facility links must tolerate a slow monitor redraw or brief world hitch.
+    local FACILITY_ONLINE_WINDOW = 20
+    local FACILITY_LEASE_SECONDS = 15
+    local FACILITY_MAIL_RETRY_MIN = 3
+    local FACILITY_MAIL_RETRY_MAX = 15
     local display = dofile("/helios/core/display.lua")
     display.start(config)
+    local accessibility = dofile("/helios/core/accessibility.lua")
+    accessibility.apply(term.current(), config)
+    if fs.exists("/helios/core/boot.lua") then
+        dofile("/helios/core/boot.lua").run(config)
+    end
     local ui = dofile("/helios/core/ui.lua")
+    ui.configure(config)
     ui.setVersion(config.version)
+    local language = dofile("/helios/core/i18n.lua").new(config)
+    local function tr(key, values, fallback) return language.get(key, values, fallback) end
+    -- A complete plant poll can involve dozens of synchronous peripheral calls,
+    -- both governors, verified actuator writes, logging, networking, and a full
+    -- monitor redraw.  CC's watchdog measures the whole uninterrupted Lua pass,
+    -- not each individual operation.  Yield between safety-complete phases so a
+    -- larger facility cannot be killed with "Too long without yielding".
+    local watchdogSequence = 0
+    local function watchdogYield()
+        if type(os.queueEvent) ~= "function" or type(os.pullEventRaw) ~= "function" then
+            if type(sleep) == "function" then sleep(0) end
+            return
+        end
+        -- sleep(0) filters for its timer and discards monitor_touch, mouse, and
+        -- network events which arrive first.  A private queued event yields to
+        -- CC's scheduler immediately without consuming operator input.
+        watchdogSequence = watchdogSequence + 1
+        local marker = "helios_watchdog_yield_" .. tostring(watchdogSequence)
+        os.queueEvent(marker)
+        local deferred = {}
+        while true do
+            local event = { os.pullEventRaw() }
+            if event[1] == marker then break end
+            deferred[#deferred + 1] = event
+        end
+        for _, event in ipairs(deferred) do
+            os.queueEvent(compat.unpack(event))
+        end
+    end
+    local operationalLog
+    if fs.exists("/helios/core/event_log.lua") then
+        local ok, loaded = pcall(dofile, "/helios/core/event_log.lua")
+        if ok then operationalLog = loaded end
+    end
+    local function recordEvent(key, severity, subsystem, values, pages)
+        if not operationalLog or (config.logging and config.logging.enabled == false) then return end
+        -- History must never become a new failure mode for plant control.
+        pcall(operationalLog.append, key, { severity=severity, subsystem=subsystem, values=values,
+            pages=pages, retentionDays=config.logging and config.logging.retentionDays or 7 })
+    end
+    recordEvent("log.mainframe_started", "info", "mainframe",
+        { version=config.version, computer=config.computerId })
+    local loggedStates = { reactors={}, turbines={}, storage=nil, alarm=nil,
+        terminals={}, facilities={}, discovery=nil }
+    local function valueKey(value)
+        return "value." .. tostring(value or "unknown"):lower():gsub("[^%w]+", "_"):gsub("^_+", ""):gsub("_+$", "")
+    end
+    local function tv(value) return language.value(value) end
+    local gui = dofile("/helios/core/gui.lua")
+    gui.configure(config)
+    local guiLoader = dofile("/helios/core/gui_loader.lua")
+    local uiContract = dofile("/helios/core/ui_contract.lua")
     local configStore = dofile("/helios/core/config.lua")
     local moduleLoader = dofile("/helios/core/module_loader.lua")
     local registry = dofile("/helios/mainframe/device_registry.lua")
@@ -20,6 +84,10 @@ function mainframe.run(config)
     if not storageAdapter then error(storageModuleError, 0) end
     local powerFormat = dofile("/helios/core/power_format.lua")
     local network = dofile("/helios/core/network.lua")
+    network.configure(config)
+    local networkSecurity = dofile("/helios/core/network_security.lua")
+    local facilityProtocol = dofile("/helios/core/facility_protocol.lua")
+    local authority = dofile("/helios/core/mainframe_authority.lua")
     local devices = {}
     local reactors = {}
     local turbines = {}
@@ -36,21 +104,261 @@ function mainframe.run(config)
     local conditionSamples = {}
     local silenceButton
     local alarmButton
+    local scramButton
     local modemCount = network.openAll()
     local terminals = network.loadPeers()
     local missingDevices = {}
     local sessionId = network.sessionId("mainframe")
+    local facilityIdentity = assert(facilityProtocol.identity({
+        nodeId = "mainframe:" .. tostring(os.getComputerID()),
+        sessionId = sessionId,
+        role = "mainframe",
+        software = "helios",
+        softwareVersion = config.version,
+    }))
+    local facilitySequence = 0
+    local facilityCommandRevision = math.floor((os.epoch and os.epoch("utc") or network.now() * 1000))
+    local facilityTracker = facilityProtocol.newSequenceTracker()
+    local facilitySiteId = tostring((config.network or {}).siteId or "default")
+    local overseerCollectorLeaseUntil = 0
+    local facilityFile = "/helios/data/facilities.lua"
+    local facilityRegistryLimit = 65536
+    local facilityEntryLimit = 256
+    local facilities = {}
+    if fs.exists(facilityFile) and fs.getSize(facilityFile) <= facilityRegistryLimit then
+        local handle = fs.open(facilityFile, "r")
+        local contents = handle and handle.readAll()
+        if handle then handle.close() end
+        if contents then
+            sleep(0)
+            contents = contents:gsub("^%s*return%s+", "", 1)
+            local loaded = textutils.unserialize(contents)
+            if type(loaded) == "table" then
+                local accepted = 0
+                for nodeId, facility in pairs(loaded) do
+                    if accepted >= facilityEntryLimit then break end
+                    if type(nodeId) == "string" and type(facility) == "table" then
+                        facilities[nodeId] = facility
+                        accepted = accepted + 1
+                        if accepted % 8 == 0 then sleep(0) end
+                    end
+                end
+            end
+        end
+    end
+    local authorityState = authority.new(config.control.mainframeAuthority,
+        os.getComputerID())
     local identityClaims = {}
     local idConflicts = {}
     local dashboardButtons = {}
     local governorMemory = turbineGovernor.new()
     local reactorGovernorMemory = reactorGovernor.new()
+    local plantRechargeActive
     local manualNotice
     local manualSafetyState = manualControl.newSafetyState()
     local minimumPowerReserve
     local returnToAutomatic
+    local deviceName
+    local sendFacility
+    local dispatchGuardians
+    local masterScram = dofile("/helios/core/master_scram.lua")
+    local scramState = masterScram.new()
+    local scramTick, enforceScram
+
+    local function planGeneration(powerReserve, powerDemand)
+        local low = tonumber(config.control.storageLow) or 25
+        local high = tonumber(config.control.storageHigh) or 85
+        if powerReserve == nil then
+            plantRechargeActive = false
+        elseif plantRechargeActive == nil then
+            plantRechargeActive = powerReserve < high
+        elseif powerReserve >= high then
+            plantRechargeActive = false
+        elseif powerReserve < low then
+            plantRechargeActive = true
+        end
+
+        local sources = {}
+        local linkNow = network.now()
+        for nodeId, facility in pairs(facilities) do
+            facility.dispatchRequested = false
+            facility.dispatchTarget = 0
+            local telemetry = facility.telemetry or {}
+            local online = linkNow - (tonumber(facility.lastSeen) or 0) <= FACILITY_ONLINE_WINDOW
+            local capacity = tonumber(telemetry.ratedOutput) or 0
+            if facility.facilityType == "draconic_reactor" and online and
+               telemetry.commissioned == true and telemetry.remoteCommands == true and
+               telemetry.localAuthority == true and telemetry.mode == "AUTO" and
+               capacity > 0 then
+                -- A hot Guardian core with export closed is still an active
+                -- source. Prefer it over starting another cold generator.
+                local state = tostring(telemetry.state or ""):lower()
+                local active = state == "running" or state == "online"
+                sources[#sources + 1] = {
+                    kind = "guardian", unit = facility, name = nodeId,
+                    capacity = capacity,
+                    priority = active and 1 or 2,
+                }
+            end
+        end
+        for _, turbine in ipairs(turbines) do
+            turbine.dispatchRequested = false
+            turbine.dispatchMode = "COASTING"
+            turbine.requestedSteam = 0
+            local profile = (config.control.turbineProfiles or {})[tostring(turbine.name)]
+            if type(profile) == "table" and profile.calibrated == true and
+               turbine.error == nil then
+                local observed = tonumber(turbine.energyProduction) or 0
+                if observed > (tonumber(profile.maximumPower) or 0) then
+                    profile.maximumPower = observed
+                    governorMemory.profileDirty = true
+                end
+                local assisted = profile.assistedIdle == true
+                local target = tonumber(profile.targetRpm) or config.control.highBandRpm
+                local warm = (tonumber(turbine.rotorSpeed) or 0) >=
+                    target * (tonumber(config.control.assistedIdleRpmRatio) or 0.75)
+                sources[#sources + 1] = {
+                    kind = "turbine", unit = turbine, profile = profile,
+                    capacity = tonumber(profile.maximumPower) or 0,
+                    -- Direct power reactors are the primary recharge plant.  A
+                    -- turbine remains the fast-response path, but it must not
+                    -- silently displace a calibrated power source while the
+                    -- storage bank is below its recharge target.
+                    priority = assisted and 3 or warm and 4 or 5,
+                }
+            end
+        end
+        for _, reactor in ipairs(reactors) do
+            reactor.powerDispatchRequested = false
+            reactor.powerDispatchTarget = 0
+            local profile = (config.control.powerReactorProfiles or {})[tostring(reactor.name)]
+            if reactor.mode == "power" and type(profile) == "table" and
+               reactor.error == nil then
+                sources[#sources + 1] = {
+                    kind = "reactor", unit = reactor, profile = profile,
+                    capacity = tonumber(profile.maximumPower) or 0,
+                    priority = reactor.active == true and 1 or 2,
+                }
+            end
+        end
+        table.sort(sources, function(a, b)
+            if a.priority ~= b.priority then return a.priority < b.priority end
+            -- An unlearned source has no usable capacity estimate.  It is a
+            -- fallback, never evidence that the requested generation has
+            -- already been assigned.
+            local aKnown = (tonumber(a.capacity) or 0) > 0
+            local bKnown = (tonumber(b.capacity) or 0) > 0
+            if aKnown ~= bKnown then return aKnown end
+            if a.capacity ~= b.capacity then return a.capacity > b.capacity end
+            return tostring(a.unit.name or a.name) < tostring(b.unit.name or b.name)
+        end)
+
+        local totalCapacity = 0
+        for _, source in ipairs(sources) do
+            totalCapacity = totalCapacity + math.max(0, tonumber(source.capacity) or 0)
+        end
+        local rechargeTarget = 0
+        if plantRechargeActive and powerReserve ~= nil and totalCapacity > 0 then
+            -- Storage is the plant's load while a recharge cycle is active.
+            -- Run every commissioned source at its proven safe capacity until
+            -- the high threshold is reached; do not taper merely because the
+            -- bank is large or the instantaneous grid flow is already positive.
+            rechargeTarget = totalCapacity
+        end
+        local remaining = plantRechargeActive and math.max(1,
+            tonumber(powerDemand) or 0, rechargeTarget) or 0
+        local unknownFallbackAssigned = false
+        for _, source in ipairs(sources) do
+            if remaining > 0 then
+                local knownCapacity = (tonumber(source.capacity) or 0) > 0
+                -- During full-fleet recharge, select every source. Outside
+                -- that cycle, select at most one unlearned fallback and do not
+                -- let it consume demand needed by later calibrated sources.
+                local select = plantRechargeActive or knownCapacity or
+                    not unknownFallbackAssigned
+                local assigned = knownCapacity and
+                    (plantRechargeActive and source.capacity or
+                        math.min(remaining, source.capacity)) or remaining
+                if not knownCapacity then unknownFallbackAssigned = true end
+                if select then
+                if source.kind == "turbine" then
+                    source.unit.dispatchRequested = true
+                    source.unit.dispatchMode = "GENERATING"
+                    source.unit.requestedSteam = tonumber(source.profile.flowLimit) or 0
+                elseif source.kind == "reactor" then
+                    source.unit.powerDispatchRequested = true
+                    source.unit.powerDispatchTarget = assigned
+                else
+                    source.unit.dispatchRequested = true
+                    source.unit.dispatchTarget = assigned
+                end
+                end
+                if knownCapacity and not plantRechargeActive then
+                    remaining = math.max(0, remaining - source.capacity)
+                end
+            end
+        end
+
+        for _, turbine in ipairs(turbines) do
+            local profile = (config.control.turbineProfiles or {})[tostring(turbine.name)]
+            if turbine.dispatchRequested ~= true and type(profile) == "table" and
+               profile.assistedIdle == true then
+                local target = tonumber(profile.targetRpm) or config.control.highBandRpm
+                local floor = target * (tonumber(config.control.assistedIdleRpmRatio) or 0.75)
+                turbine.dispatchMode = "ASSISTED IDLE"
+                if (tonumber(turbine.rotorSpeed) or 0) < floor then
+                    turbine.requestedSteam = math.min(
+                        tonumber(profile.flowLimit) or math.huge,
+                        tonumber(config.control.assistedIdleFlow) or 250)
+                end
+            end
+        end
+        return plantRechargeActive == true
+    end
 
     local timeoutChoices = { 300, 900, 1800, 3600 }
+
+    local function saveAuthority()
+        config.control.mainframeAuthority = authorityState.mode
+        configStore.save(config)
+    end
+
+    local function advertiseMainframe()
+        network.broadcast({
+            helios = true,
+            kind = "mainframe_presence",
+            sourceId = os.getComputerID(),
+            sessionId = sessionId,
+            authority = authorityState.mode,
+            version = config.version,
+            sentAt = network.now(),
+        })
+    end
+
+    local function isFacilityCollector()
+        return authority.canControl(authorityState) and
+            network.now() >= overseerCollectorLeaseUntil
+    end
+
+    local function advertiseFacilityCollector()
+        if not isFacilityCollector() then return false end
+        facilitySequence = facilitySequence + 1
+        local message = facilityProtocol.make("collector_presence", facilityIdentity,
+            facilitySequence, {
+                siteId = facilitySiteId,
+                collectorRole = "mainframe",
+                collectorPriority = 50,
+                leaseSeconds = FACILITY_LEASE_SECONDS,
+            }, network.now())
+        if not message then return false end
+        return network.broadcastOn(facilityProtocol.rednetProtocol, message)
+    end
+
+    local function selectAuthority(mode)
+        authority.select(authorityState, mode)
+        saveAuthority()
+        advertiseMainframe()
+    end
 
     -- @section DISCOVERY AND NETWORK IDENTITY
     local function sameList(a, b)
@@ -64,9 +372,8 @@ function mainframe.run(config)
         local conflicts = {}
         for id, claims in pairs(identityClaims) do
             local count = 0
-            for claim, seenAt in pairs(claims) do
-                if now - seenAt <= 10 then count = count + 1 else claims[claim] = nil end
-            end
+            compat.prune(claims, function(_, seenAt) return now - seenAt > 10 end)
+            for _ in pairs(claims) do count = count + 1 end
             if tonumber(id) == os.getComputerID() then count = count + 1 end
             if count > 1 then conflicts[#conflicts + 1] = tonumber(id) or id end
         end
@@ -96,6 +403,7 @@ function mainframe.run(config)
     end
 
     local function rescan(acceptChanges)
+        display.refresh()
         modemCount = network.openAll()
         local previous = {}
         if acceptChanges then
@@ -118,10 +426,15 @@ function mainframe.run(config)
         end
         devices = scanned
         registry.save(devices)
-        reactors = reactorAdapter.readAll(devices)
-        turbines = turbineAdapter.readAll(devices)
-        storages = storageAdapter.readAll(devices, config.power)
         registryStale = false
+        local missingCount=0;for _ in pairs(missingDevices) do missingCount=missingCount+1 end
+        local counts=registry.countByCategory(devices)
+        local discoverySignature=table.concat({counts.reactor,counts.turbine,counts.battery,missingCount},":")
+        if loggedStates.discovery~=discoverySignature then
+            recordEvent("log.discovery_complete", missingCount>0 and "warning" or "info", "discovery",
+                { reactors=counts.reactor, turbines=counts.turbine, storage=counts.battery, missing=missingCount })
+            loggedStates.discovery=discoverySignature
+        end
     end
 
     -- @section ALARMS
@@ -131,7 +444,11 @@ function mainframe.run(config)
             local types = { peripheral.getType(name) }
             for _, peripheralType in ipairs(types) do
                 if peripheralType == "speaker" then
-                    pcall(peripheral.call, name, "playSound", sound, config.alarms.volume, pitch)
+                    local ok, played=pcall(peripheral.call, name, "playSound", sound, config.alarms.volume, pitch)
+                    if (not ok or played==false) and sound=="minecraft:block.note_block.bell" then
+                        pcall(peripheral.call,name,"playNote","bell",config.alarms.volume,
+                            math.max(0,math.min(24,math.floor(12+12*math.log(pitch)/math.log(2)))))
+                    end
                     break
                 end
             end
@@ -144,17 +461,23 @@ function mainframe.run(config)
         local function alarmName(name)
             return (config.deviceAliases and config.deviceAliases[name]) or name
         end
-        local function add(level, key, message)
+        local function add(level, key, message, metadata)
             activeKeys[key] = true
             conditionSamples[key] = (conditionSamples[key] or 0) + 1
             if conditionSamples[key] >= config.alarms.confirmSamples then
-                candidates[#candidates + 1] = { level = level, key = key, message = message }
+                candidates[#candidates + 1] = {
+                    level = level, key = key, message = message,
+                    facilityNodeId = metadata and metadata.facilityNodeId or nil,
+                }
             end
         end
-        local function addConfirmed(level, key, message)
+        local function addConfirmed(level, key, message, metadata)
             activeKeys[key] = true
             conditionSamples[key] = config.alarms.confirmSamples
-            candidates[#candidates + 1] = { level = level, key = key, message = message }
+            candidates[#candidates + 1] = {
+                level = level, key = key, message = message,
+                facilityNodeId = metadata and metadata.facilityNodeId or nil,
+            }
         end
 
         for _, reactor in ipairs(reactors) do
@@ -168,6 +491,10 @@ function mainframe.run(config)
             elseif reactor.governor and reactor.governor.state == "STEAM SURPLUS" then
                 add(2, reactor.name .. ":steam-surplus",
                     alarmName(reactor.name) .. " STEAM OUTPUT CANNOT REDUCE")
+            elseif reactor.governor and reactor.governor.state == "CALIBRATION FAILED" then
+                addConfirmed(2, reactor.name .. ":calibration",
+                    alarmName(reactor.name) .. " CALIBRATION FAILED: " ..
+                    tostring(reactor.governor.reason or "invalid operating result"))
             elseif reactor.governor and reactor.governor.state == "RODS NOT UNIFORM" then
                 add(2, reactor.name .. ":rod-levels",
                     alarmName(reactor.name) .. " CONTROL RODS NOT UNIFORM")
@@ -197,15 +524,27 @@ function mainframe.run(config)
                 add(2, storage.name .. ":telemetry", alarmName(storage.name) .. " TELEMETRY LOST")
             end
         end
+        local facilityNow = network.now()
+        for nodeId, facility in pairs(facilities) do
+            local telemetry = facility.telemetry
+            local age = facilityNow - (tonumber(facility.lastSeen) or 0)
+            if type(telemetry) == "table" and age <= FACILITY_ONLINE_WINDOW and
+               tonumber(telemetry.alarmLevel) then
+                local level = math.max(1, math.min(3, tonumber(telemetry.alarmLevel)))
+                addConfirmed(level, nodeId .. ":" ..
+                    tostring(telemetry.alarmCode or "facility-alarm"),
+                    tostring(telemetry.alarmMessage or
+                        (alarmName(nodeId) .. " FACILITY ALARM")),
+                    { facilityNodeId = nodeId })
+            end
+        end
         if not maintenance then
             for name, category in pairs(missingDevices) do
                 local level = category == "battery" and 2 or 3
                 add(level, name .. ":missing", alarmName(name) .. " CONNECTION LOST")
             end
         end
-        for key in pairs(conditionSamples) do
-            if not activeKeys[key] then conditionSamples[key] = nil end
-        end
+        compat.prune(conditionSamples, function(key) return not activeKeys[key] end)
         table.sort(candidates, function(a, b)
             if a.level ~= b.level then return a.level > b.level end
             return a.key < b.key
@@ -220,6 +559,10 @@ function mainframe.run(config)
             ui.setCriticalAlarm(false)
             if previous then playSound("minecraft:block.note_block.pling", 1.5) end
             silencedAlarm = nil
+            if loggedStates.alarm then
+                recordEvent("log.alarm_cleared", "info", "alarm", { code=loggedStates.alarm })
+                loggedStates.alarm = nil
+            end
             return
         end
 
@@ -230,6 +573,11 @@ function mainframe.run(config)
         if signature ~= previousSignature then
             silencedAlarm = nil
             lastAlarmSound = 0
+        end
+        if signature ~= loggedStates.alarm then
+            recordEvent("log.alarm_raised", currentAlarm.level >= 3 and "critical" or "warning", "alarm",
+                { code=currentAlarm.key, level=currentAlarm.level }, { currentAlarm.message })
+            loggedStates.alarm = signature
         end
         if silencedAlarm == signature then return end
 
@@ -244,11 +592,76 @@ function mainframe.run(config)
         end
     end
 
+    -- @section MASTER SCRAM
+    local function scramAllowed()
+        return authority.canControl(authorityState) and #idConflicts==0
+    end
+
+    local function scramTargets(add)
+        for _, reactor in ipairs(reactors) do add("reactor",reactor.name) end
+        for _, turbine in ipairs(turbines) do add("turbine",turbine.name) end
+        for name, category in pairs(missingDevices) do
+            if category=="reactor" or category=="turbine" then add(category,name) end
+        end
+        for nodeId, facility in pairs(facilities) do
+            if facility.facilityType=="draconic_reactor" then add("guardian",nodeId) end
+        end
+    end
+
+    local function scramSound(pitch)
+        pcall(playSound,"minecraft:block.note_block.bell",pitch)
+    end
+
+    scramTick = function()
+        local now=network.now()
+        local transition=masterScram.advance(scramState,now,scramTargets)
+        if transition=="latched" then
+            recordEvent("scram.log_latched","critical","operator")
+            scramState.lastSecond=nil
+            -- Surface the latch before potentially slow hardware read-back.
+            local previousTerminal=term.current()
+            pcall(function()
+                local info=masterScram.summary(scramState,now)
+                display.useNative();masterScram.banner(gui,language,info)
+                display.useMonitors();masterScram.banner(gui,language,info)
+            end)
+            term.redirect(previousTerminal)
+            scramSound(0.5)
+            return true
+        end
+        if scramState.phase=="pending" then
+            local second=masterScram.remaining(scramState,now)
+            if second~=scramState.lastSecond then
+                scramState.lastSecond=second; scramSound(1)
+            end
+        elseif scramState.phase=="latched" and not scramState.silenced and
+               masterScram.summary(scramState,now).status~="complete" and
+               now-(scramState.lastSound or 0)>=config.alarms.criticalRepeat then
+            scramSound(0.5); scramState.lastSound=now
+        end
+        return false
+    end
+
     -- @section TELEMETRY AND GOVERNORS
     local function pollReactors()
+        authority.expire(authorityState, network.now(), 5)
+        advertiseMainframe()
+        advertiseFacilityCollector()
+        if masterScram.blocked(scramState) and network.now()-(scramState.lastScan or 0)>=5 then
+            pcall(rescan);scramState.lastScan=network.now()
+        end
         reactors = reactorAdapter.readAll(devices)
+        watchdogYield()
         turbines = turbineAdapter.readAll(devices)
+        watchdogYield()
         storages = storageAdapter.readAll(devices, config.power)
+        watchdogYield()
+        scramTick()
+        if masterScram.blocked(scramState) then
+            enforceScram()
+            updateAlarm()
+            return
+        end
         if config.control.mode == "manual" then
             local failover, reserve = manualControl.shouldFailover(manualSafetyState,
                 storages,
@@ -259,17 +672,39 @@ function mainframe.run(config)
             end
         end
         local manualAuthority = config.control.mode == "manual"
+        local authorityPaused = not authority.canControl(authorityState)
         local now = os.epoch("utc") / 1000
         local steamPrimeRequested = turbineGovernor.needsSteamPrime(
             governorMemory, turbines)
+        local powerDemand = 0
+        local powerStored, powerCapacity = 0, 0
+        for _, storage in ipairs(storages) do
+            powerDemand = powerDemand + math.max(0, tonumber(storage.output) or 0)
+            if storage.telemetryOk ~= false and tonumber(storage.stored) and
+               tonumber(storage.capacity) and tonumber(storage.capacity) > 0 then
+                powerStored = powerStored + tonumber(storage.stored)
+                powerCapacity = powerCapacity + tonumber(storage.capacity)
+            end
+        end
+        local combinedPowerReserve = powerCapacity > 0 and
+            powerStored / powerCapacity * 100 or nil
+        local generationNeeded = planGeneration(combinedPowerReserve, powerDemand)
+        if dispatchGuardians then
+            dispatchGuardians(maintenance or manualAuthority or authorityPaused)
+        end
         local _, steamDemand = reactorGovernor.evaluateAll(reactorGovernorMemory,
             reactors, turbines, config.control, {
-                maintenance = maintenance or manualAuthority,
+                maintenance = maintenance or manualAuthority or authorityPaused,
                 mainframeId = os.getComputerID(),
                 idConflicts = idConflicts,
                 now = now,
                 steamPrimeRequested = steamPrimeRequested,
+                powerReserve = combinedPowerReserve,
+                powerDemand = powerDemand,
+                plantDispatch = true,
+                generationNeeded = generationNeeded,
             })
+        watchdogYield()
         for _, reactor in ipairs(reactors) do
             if reactor.governor and reactor.governor.calibrationCompleted == true then
                 turbineGovernor.requestSteamPrime(governorMemory)
@@ -278,37 +713,98 @@ function mainframe.run(config)
         if reactorGovernor.consumeProfileChanges(reactorGovernorMemory) then
             configStore.save(config)
         end
+        scramTick()
+        if masterScram.blocked(scramState) then enforceScram(); updateAlarm(); return end
         reactorGovernor.applyAll(reactorGovernorMemory, reactors, config.control, {
-            maintenance = maintenance or manualAuthority,
+            maintenance = maintenance or manualAuthority or authorityPaused,
             now = now,
         }, {
             setActive = reactorAdapter.setActive,
             setControlRodExposure = reactorAdapter.setControlRodExposure,
         })
+        watchdogYield()
 
         local steamSource = reactorGovernor.steamSourceStatus(reactors,
             steamDemand, config.control)
+        -- Recalibrating reactors are intentionally excluded from the aggregate
+        -- steam-source summary, so their hot-fluid buffer is not represented
+        -- by steamSource.bufferPercent. Read the explicit baseline-wait state
+        -- to ensure one turbine remains available as a temporary drain.
+        local calibrationDrainBuffer=reactorGovernor.commissioningBuffer(reactors)
         turbineGovernor.evaluateAll(governorMemory, turbines, config.control, {
-            maintenance = maintenance or manualAuthority,
+            maintenance = maintenance or manualAuthority or authorityPaused,
             mainframeId = os.getComputerID(),
             idConflicts = idConflicts,
             now = now,
+            calibrationBlocked = reactorGovernorMemory.commissioningActive == true,
+            calibrationBlockReason = reactorGovernorMemory.commissioningActive == true and
+                "Waiting for sequential reactor commissioning" or nil,
+            calibrationDrainNeeded = reactorGovernorMemory.commissioningActive == true,
+            calibrationDrainBufferPercent = calibrationDrainBuffer,
             steamSourceManaged = steamSource.managed,
             steamSourceReady = steamSource.ready,
             steamSourceReason = steamSource.reason,
             steamSourceBufferPercent = steamSource.bufferPercent,
+            generationNeeded = generationNeeded,
         })
+        watchdogYield()
         if turbineGovernor.consumeProfileChanges(governorMemory) then
             configStore.save(config)
         end
+        scramTick()
+        if masterScram.blocked(scramState) then enforceScram(); updateAlarm(); return end
         turbineGovernor.applyAll(governorMemory, turbines, config.control, {
-                maintenance = maintenance or manualAuthority,
+                maintenance = maintenance or manualAuthority or authorityPaused,
                 now = now,
         }, {
             setActive = turbineAdapter.setActive,
             setFlowLimit = turbineAdapter.setFlowLimit,
             setInductor = turbineAdapter.setInductor,
         })
+        watchdogYield()
+        for _, reactor in ipairs(reactors) do
+            local state = reactor.governor and (reactor.governor.state or reactor.governor.actuatorState) or
+                (reactor.error and "FAULT" or reactor.active and "ACTIVE" or "OFFLINE")
+            if loggedStates.reactors[reactor.name] ~= state then
+                recordEvent("log.reactor_state", state == "FAULT" and "critical" or "info", "reactor",
+                    { device=deviceName(reactor.name), state_key=valueKey(state) })
+                loggedStates.reactors[reactor.name] = state
+            end
+        end
+        for _, turbine in ipairs(turbines) do
+            local state = turbine.governor and (turbine.governor.state or turbine.governor.actuatorState) or
+                (turbine.error and "FAULT" or turbine.active and "ACTIVE" or "OFFLINE")
+            if loggedStates.turbines[turbine.name] ~= state then
+                recordEvent("log.turbine_state", (state == "FAULT" or state == "OVERSPEED") and "critical" or "info", "turbine",
+                    { device=deviceName(turbine.name), state_key=valueKey(state) })
+                loggedStates.turbines[turbine.name] = state
+            end
+        end
+        local reserveBand = combinedPowerReserve and (combinedPowerReserve <= config.control.storageLow and "LOW" or
+            combinedPowerReserve >= config.control.storageHigh and "HIGH" or "NORMAL") or "UNKNOWN"
+        if loggedStates.storage ~= reserveBand then
+            recordEvent("log.storage_band", reserveBand == "LOW" and "warning" or "info", "storage",
+                { state_key=valueKey(reserveBand), percent=combinedPowerReserve and ("%.1f"):format(combinedPowerReserve) or "N/A" })
+            loggedStates.storage = reserveBand
+        end
+        local linkNow = network.now()
+        for nodeId, facility in pairs(facilities) do
+            local online = linkNow - (tonumber(facility.lastSeen) or 0) <= FACILITY_ONLINE_WINDOW
+            if loggedStates.facilities[nodeId] == nil and online then
+                recordEvent("log.facility_connected", "info", "network",
+                    { device=nodeId, role=facility.role or "facility" })
+            elseif loggedStates.facilities[nodeId] == true and not online then
+                recordEvent("log.facility_disconnected", "warning", "network", { device=nodeId })
+            end
+            loggedStates.facilities[nodeId] = online
+        end
+        for key, remote in pairs(terminals) do
+            local online = linkNow - (tonumber(remote.lastSeen) or 0) <= 10
+            if loggedStates.terminals[key] == true and not online then
+                recordEvent("log.terminal_disconnected", "info", "network", { computer=remote.id })
+            end
+            if loggedStates.terminals[key] ~= nil then loggedStates.terminals[key] = online end
+        end
         updateAlarm()
         local conflictsChanged = refreshIdConflicts()
         if conflictsChanged or #idConflicts > 0 then advertiseIntegrity() end
@@ -319,26 +815,90 @@ function mainframe.run(config)
     end
 
     -- @section REMOTE TELEMETRY
+    local function facilityReactorViews()
+        local result = {}
+        local now = network.now()
+        for nodeId, facility in pairs(facilities) do
+            if facility.facilityType == "draconic_reactor" then
+                local telemetry = facility.telemetry or {}
+                local age = math.max(0, now - (tonumber(facility.lastSeen) or 0))
+                local state = tostring(telemetry.state or "unknown")
+                result[#result + 1] = {
+                    name = nodeId,
+                    facility = true,
+                    remote = true,
+                    facilityType = facility.facilityType,
+                    softwareVersion = facility.softwareVersion,
+                    computerId = facility.id,
+                    online = age <= FACILITY_ONLINE_WINDOW,
+                    telemetryAge = age,
+                    active = state == "running" or state == "online",
+                    state = state,
+                    mode = telemetry.mode,
+                    request = telemetry.request,
+                    generationRate = telemetry.generationRate,
+                    energyProduction = telemetry.generationRate,
+                    temperature = telemetry.temperature,
+                    fieldStrength = telemetry.fieldStrength,
+                    maxFieldStrength = telemetry.maxFieldStrength,
+                    energySaturation = telemetry.energySaturation,
+                    maxEnergySaturation = telemetry.maxEnergySaturation,
+                    fuelConversion = telemetry.fuelConversion,
+                    maxFuelConversion = telemetry.maxFuelConversion,
+                    fieldGate = telemetry.fieldGate,
+                    exportGate = telemetry.exportGate,
+                    guardianMessage = telemetry.guardianMessage,
+                    alarmLevel = telemetry.alarmLevel,
+                    alarmCode = telemetry.alarmCode,
+                    alarmMessage = telemetry.alarmMessage,
+                    localAuthority = telemetry.localAuthority,
+                    remoteCommands = telemetry.remoteCommands,
+                    remoteTarget = telemetry.remoteTarget,
+                    dispatchRequested = facility.dispatchRequested == true,
+                    dispatchTarget = facility.dispatchTarget,
+                    commissioned = telemetry.commissioned,
+                    ratedOutput = telemetry.ratedOutput,
+                }
+            end
+        end
+        table.sort(result, function(a, b) return tostring(a.name) < tostring(b.name) end)
+        return result
+    end
+
     local function snapshotFor(assignment)
-        local includeAll = assignment == "all"
-        return {
+        -- A terminal's assignment selects its preferred presentation; it is not
+        -- an authorization boundary. Graphical remotes expose navigation for
+        -- the whole read-only plant, so every snapshot must carry every page.
+        return uiContract.attach({
             helios = true,
             kind = "snapshot",
             version = config.version,
             sentAt = network.now(),
             assignment = assignment,
-            reactors = (includeAll or assignment == "reactor") and reactors or {},
-            turbines = (includeAll or assignment == "turbine") and turbines or {},
-            storages = (includeAll or assignment == "battery") and storages or {},
+            reactors = reactors,
+            facilityReactors = facilityReactorViews(),
+            turbines = turbines,
+            storages = storages,
             aliases = config.deviceAliases,
             showPeripheralNames = config.ui.showPeripheralNames,
             power = config.power,
             alarm = currentAlarm,
+            masterScram = masterScram.summary(scramState,network.now()),
             alarmSilenced = currentAlarm ~= nil and silencedAlarm == alarmSignature(),
             alarmVolume = config.alarms.volume,
             idConflicts = idConflicts,
             control = config.control,
-        }
+            offlineFacilities = (function()
+                local count = 0
+                local now = network.now()
+                for _, facility in pairs(facilities) do
+                    if now - (tonumber(facility.lastSeen) or 0) > FACILITY_ONLINE_WINDOW then
+                        count = count + 1
+                    end
+                end
+                return count
+            end)(),
+        })
     end
 
     local function sendSnapshot(id, assignment)
@@ -351,8 +911,265 @@ function mainframe.run(config)
         end
     end
 
+    local function saveFacilities()
+        if not fs.exists("/helios/data") then fs.makeDir("/helios/data") end
+        local handle = fs.open(facilityFile, "w")
+        if not handle then return false end
+        local registrations = {}
+        for nodeId, facility in pairs(facilities) do
+            registrations[nodeId] = {
+                id = facility.id,
+                nodeId = facility.nodeId,
+                role = facility.role,
+                software = facility.software,
+                softwareVersion = facility.softwareVersion,
+                facilityType = facility.facilityType,
+                capabilities = facility.capabilities,
+                uiProfile = facility.uiProfile,
+                lastSeen = facility.lastSeen,
+            }
+        end
+        handle.write("return " .. textutils.serialize(registrations))
+        handle.close()
+        return true
+    end
+
+    local function refreshFacilities()
+        local now = network.now()
+        local removed = compat.prune(facilities, function(_, facility)
+            return now - (tonumber(facility.lastSeen) or 0) > FACILITY_ONLINE_WINDOW
+        end, function(nodeId) loggedStates.facilities[nodeId] = nil end)
+        refreshIdConflicts()
+        saveFacilities()
+        return removed
+    end
+
+    sendFacility = function(kind, target, payload)
+        facilitySequence = facilitySequence + 1
+        local outgoing = facilityProtocol.make(kind, facilityIdentity,
+            facilitySequence, payload, network.now())
+        if outgoing then
+            return network.sendOn(facilityProtocol.rednetProtocol, target, outgoing), outgoing
+        end
+        return false
+    end
+
+    dispatchGuardians = function(paused)
+        if not isFacilityCollector() then return false end
+        local now = network.now()
+        local sent = false
+        for nodeId, facility in pairs(facilities) do
+            local telemetry = facility.telemetry or {}
+            local online = now - (tonumber(facility.lastSeen) or 0) <= FACILITY_ONLINE_WINDOW
+            if facility.facilityType == "draconic_reactor" and online and
+               facility.id and telemetry.remoteCommands == true then
+                local target = not paused and facility.dispatchRequested == true and
+                    math.max(0, tonumber(facility.dispatchTarget) or 0) or 0
+                local rated = math.max(0, tonumber(telemetry.ratedOutput) or 0)
+                local ratio = rated > 0 and target / rated or 0
+                local level = ratio <= 0.25 and "MIN" or ratio <= 0.50 and "MED" or "MAX"
+                local action = target > 0 and "generate" or "idle"
+                local key = action .. ":" .. (target > 0 and level or "")
+                if facility.commandDesiredKey ~= key then
+                    facilityCommandRevision = math.max(facilityCommandRevision + 1,
+                        math.floor((os.epoch and os.epoch("utc") or now * 1000)))
+                    facility.commandDesiredKey = key
+                    facility.commandRevision = facilityCommandRevision
+                    facility.commandAction = action
+                    facility.commandLevel = target > 0 and level or nil
+                    facility.commandStatus = "pending"
+                    facility.commandAttempts = 0
+                    facility.commandNextSend = 0
+                end
+                local applied = tonumber(telemetry.lastAppliedCommandRevision)
+                if applied and applied == tonumber(facility.commandRevision) then
+                    facility.commandStatus = tostring(telemetry.lastCommandStatus or "accepted")
+                end
+                if facility.commandStatus == "pending" and now >= (tonumber(facility.commandNextSend) or 0) then
+                    local delivered, outgoing = sendFacility("control_command", facility.id, {
+                        siteId = facilitySiteId,
+                        targetNodeId = nodeId,
+                        action = facility.commandAction,
+                        level = facility.commandLevel,
+                        commandRevision = facility.commandRevision,
+                    })
+                    facility.commandAttempts = (tonumber(facility.commandAttempts) or 0) + 1
+                    facility.commandMessageId = outgoing and outgoing.messageId or nil
+                    local delay = math.min(FACILITY_MAIL_RETRY_MAX,
+                        FACILITY_MAIL_RETRY_MIN * 2 ^ math.min(2, facility.commandAttempts - 1))
+                    facility.commandNextSend = now + delay
+                    sent = delivered or sent
+                end
+            end
+        end
+        return sent
+    end
+
+    local function scramFacility(nodeId)
+        local facility = facilities[nodeId]
+        if not facility or not facility.id then return false end
+        return sendFacility("emergency_command", facility.id, {
+            siteId = facilitySiteId,
+            targetNodeId = nodeId,
+            action = "scram",
+            reason = "operator requested emergency shutdown from HELIOS",
+        })
+    end
+
+    enforceScram = function()
+        local now=network.now()
+        masterScram.beginPoll(scramState)
+        scramTargets(function(kind,name) masterScram.remember(scramState,kind,name) end)
+        local allowed=scramAllowed()
+        for _, reactor in ipairs(reactors) do
+            local verified=masterScram.stopReactor(reactor,reactorAdapter,allowed)
+            reactor.governor=nil
+            masterScram.result(scramState,"reactor",reactor.name,verified)
+            watchdogYield()
+        end
+        for _, turbine in ipairs(turbines) do
+            local verified=masterScram.stopTurbine(turbine,turbineAdapter,allowed)
+            turbine.governor=nil
+            masterScram.result(scramState,"turbine",turbine.name,verified)
+            watchdogYield()
+        end
+        for nodeId, facility in pairs(facilities) do
+            if facility.facilityType=="draconic_reactor" then
+                local online=now-(tonumber(facility.lastSeen) or 0)<=FACILITY_ONLINE_WINDOW
+                local collector=allowed and isFacilityCollector()
+                local verified,cooling=masterScram.checkGuardian(facility,scramState.guardianSentAt[nodeId],
+                    now,FACILITY_ONLINE_WINDOW,collector)
+                if not verified and collector and online and now>=(scramState.nextSend[nodeId] or 0) then
+                    local ok,sent,outgoing=pcall(scramFacility,nodeId)
+                    if ok and sent and not scramState.guardianSentAt[nodeId] then
+                        scramState.guardianSentAt[nodeId]=outgoing and outgoing.sentAt or network.now()
+                    end
+                    scramState.nextSend[nodeId]=now+5
+                end
+                masterScram.result(scramState,"guardian",nodeId,verified,cooling and "progress" or nil)
+            end
+        end
+        scramState.polled=true
+        local info=masterScram.summary(scramState,now)
+        local signature=info.status..":"..info.verified..":"..info.total
+        if scramState.lastResult~=signature then
+            if info.status~="complete" then scramState.silenced=false end
+            local unconfirmed={}
+            for key in pairs(scramState.targets) do
+                if not scramState.results[key] or not scramState.results[key].verified then
+                    unconfirmed[#unconfirmed+1]=key
+                end
+            end
+            table.sort(unconfirmed)
+            recordEvent("scram.log_"..info.status,info.status=="complete" and "info" or "critical","operator",
+                {verified=info.verified,total=info.total},unconfirmed)
+            scramState.lastResult=signature
+        end
+        scramTick()
+    end
+
+    local function handleFacility(sender, message)
+        if not network.accept(facilityProtocol.rednetProtocol, message) then return false end
+        local accepted, clean = facilityProtocol.acceptSequence(facilityTracker, message)
+        if not accepted then return false end
+        if clean.payload.siteId ~= facilitySiteId then return false end
+        if clean.kind == "collector_presence" and clean.source.role == "overseer" then
+            overseerCollectorLeaseUntil = network.now() + math.max(2,
+                math.min(30, tonumber(clean.payload.leaseSeconds) or 5))
+            return true
+        end
+        if clean.source.role ~= "guardian" and clean.source.role ~= "facility" then
+            return false
+        end
+        local collector = isFacilityCollector()
+        local nodeId = clean.source.nodeId
+        local previous = facilities[nodeId] or {}
+        facilities[nodeId] = {
+            id = sender,
+            nodeId = nodeId,
+            role = clean.source.role,
+            software = clean.source.software,
+            softwareVersion = clean.source.softwareVersion,
+            facilityType = clean.payload.facilityType or previous.facilityType,
+            capabilities = clean.payload.capabilities or previous.capabilities,
+            uiProfile = clean.payload.uiProfile or previous.uiProfile,
+            telemetry = clean.kind == "telemetry" and clean.payload or previous.telemetry,
+            scramTelemetryAt = clean.kind == "telemetry" and clean.sentAt or previous.scramTelemetryAt,
+            lastSeen = network.now(),
+            commandDesiredKey = previous.commandDesiredKey,
+            commandRevision = previous.commandRevision,
+            commandAction = previous.commandAction,
+            commandLevel = previous.commandLevel,
+            commandStatus = previous.commandStatus,
+            commandAttempts = previous.commandAttempts,
+            commandNextSend = previous.commandNextSend,
+            commandMessageId = previous.commandMessageId,
+        }
+        local facility = facilities[nodeId]
+        if clean.kind == "status" and tonumber(clean.payload.commandRevision) ==
+           tonumber(facility.commandRevision) then
+            facility.commandStatus = tostring(clean.payload.status or "accepted")
+            facility.commandDetail = clean.payload.detail
+        elseif clean.kind == "telemetry" and
+               tonumber(clean.payload.lastAppliedCommandRevision) == tonumber(facility.commandRevision) then
+            facility.commandStatus = tostring(clean.payload.lastCommandStatus or "accepted")
+        end
+        -- Persist registration metadata, not the one-second telemetry stream.
+        -- Live telemetry stays in memory to avoid needless disk churn.
+        if clean.kind == "hello" then saveFacilities() end
+        if clean.kind == "hello" and loggedStates.facilities[nodeId] ~= true then
+            recordEvent("log.facility_connected", "info", "network", { device=nodeId, role=clean.source.role })
+            loggedStates.facilities[nodeId] = true
+        end
+        if clean.kind == "telemetry" then
+            local state = tostring(clean.payload.state or "unknown")
+            local stateSlot = "facility:" .. nodeId
+            if loggedStates.reactors[stateSlot] ~= state then
+                recordEvent("log.guardian_state", tonumber(clean.payload.alarmLevel) and "warning" or "info", "guardian",
+                    { device=nodeId, state_key=valueKey(state) })
+                loggedStates.reactors[stateSlot] = state
+            end
+        end
+        -- Telemetry and status are one-way mailbox receipts. Acknowledging
+        -- every one-second sample doubles steady-state network traffic.
+        if collector and (clean.kind == "hello" or clean.kind == "ui_offer") then
+            local acknowledgement = facilityProtocol.acknowledge(clean, facilityIdentity,
+                facilitySequence + 1, "accepted", nil, network.now())
+            if acknowledgement then
+                facilitySequence = facilitySequence + 1
+                network.sendOn(facilityProtocol.rednetProtocol, sender, acknowledgement)
+            end
+        end
+        if collector and clean.kind == "hello" then
+            sendFacility("welcome", sender, {
+                siteId = facilitySiteId,
+                acceptedContract = facilityProtocol.name,
+                acceptedVersion = facilityProtocol.version,
+                collectorRole = "mainframe",
+                collectorPriority = 50,
+                leaseSeconds = FACILITY_LEASE_SECONDS,
+                telemetryOnly = false,
+                remoteCommands = true,
+            })
+        end
+        return true
+    end
+
     local function handleNetwork(sender, message, protocol)
-        if protocol ~= network.protocol or not network.valid(message, "hello") then return false end
+        if protocol == facilityProtocol.rednetProtocol then
+            return handleFacility(sender, message)
+        end
+        if protocol ~= network.protocol or not network.accept(protocol, message) or
+           not network.valid(message) then return false end
+        if message.kind == "mainframe_presence" then
+            local changed = authority.observe(authorityState, sender, message, network.now())
+            if changed then
+                saveAuthority()
+                advertiseMainframe()
+            end
+            return true
+        end
+        if message.kind ~= "hello" then return false end
         local claim = tostring(message.sessionId or ("legacy:" .. tostring(sender)))
         local idKey = tostring(sender)
         identityClaims[idKey] = identityClaims[idKey] or {}
@@ -361,9 +1178,9 @@ function mainframe.run(config)
         local assignment = ({ reactor = true, turbine = true, battery = true, all = true })[message.display]
             and message.display or "all"
         local key = tostring(sender) .. ":" .. claim
-        for savedKey, remote in pairs(terminals) do
-            if savedKey ~= key and tonumber(remote.id) == sender then terminals[savedKey] = nil end
-        end
+        compat.prune(terminals, function(savedKey, remote)
+            return savedKey ~= key and tonumber(remote.id) == sender
+        end)
         local previous = terminals[key]
         terminals[key] = {
             id = sender,
@@ -374,6 +1191,11 @@ function mainframe.run(config)
         if not previous or previous.display ~= assignment or previous.version ~= terminals[key].version then
             network.savePeers(terminals)
         end
+        if not previous then
+            recordEvent("log.terminal_connected", "info", "network",
+                { computer=sender, display=assignment, version=terminals[key].version })
+        end
+        loggedStates.terminals[key] = true
         sendSnapshot(sender, assignment)
         if conflictsChanged or #idConflicts > 0 then advertiseIntegrity() end
         return true
@@ -388,7 +1210,7 @@ function mainframe.run(config)
         return count
     end
 
-    local function deviceName(rawName)
+    deviceName = function(rawName)
         local alias = config.deviceAliases[rawName]
         if alias and alias ~= "" then
             if config.ui.showPeripheralNames then return alias .. " [" .. rawName .. "]" end
@@ -400,6 +1222,7 @@ function mainframe.run(config)
     local function silenceCurrentAlarm()
         if currentAlarm then
             silencedAlarm = currentAlarm.level .. ":" .. currentAlarm.key
+            recordEvent("log.alarm_silenced", "info", "operator", { code=currentAlarm.key })
             broadcastSnapshots()
         end
     end
@@ -422,6 +1245,8 @@ function mainframe.run(config)
         config.control.mode = "automatic"
         manualSafetyState = manualControl.newSafetyState()
         manualNotice = reason
+        recordEvent("log.automatic_restored", "info", "operator",
+            { recalibrate_key=valueKey(recalibrate == true) }, { reason })
         if recalibrate then
             for _, turbine in ipairs(turbines) do
                 turbineGovernor.resetCalibration(governorMemory, config.control,
@@ -450,6 +1275,7 @@ function mainframe.run(config)
         maintenanceEndsAt = nil
         maintenanceTimer = nil
         countdownTimer = nil
+        recordEvent("log.maintenance_stopped", "info", "operator")
         rescan(true)
     end
 
@@ -460,6 +1286,7 @@ function mainframe.run(config)
         maintenanceEndsAt = os.epoch("utc") + (config.discovery.maintenanceTimeout * 1000)
         maintenanceTimer = os.startTimer(config.discovery.maintenanceTimeout)
         countdownTimer = os.startTimer(1)
+        recordEvent("log.maintenance_started", "warning", "operator", { seconds=config.discovery.maintenanceTimeout })
     end
 
     local function remainingMaintenance()
@@ -490,8 +1317,12 @@ function mainframe.run(config)
         end
         for _, reactor in ipairs(reactors) do
             local plan = reactor.governor or {}
-            if plan.actuatorState == "FAULT" then
+            if plan.actuatorState == "FAULT" or plan.state == "CALIBRATION FAILED" then
                 return "CONTROL FAULT / ATTENTION REQUIRED", colors.red
+            elseif plan.state == "QUEUED" or plan.state == "CALIBRATING" or
+                   plan.state == "CALIBRATION COMPLETE" then
+                return ("AUTOMATIC / COMMISSIONING %d OF %d"):format(
+                    plan.commissioningIndex or 1, plan.commissioningTotal or 1), colors.orange
             elseif plan.state == "STARTING" or plan.state == "BASELINING" or
                    plan.state == "AVERAGING" or plan.state == "RESPONDING" or
                    plan.state == "STEAM LOW" or plan.state == "STEAM HIGH" or
@@ -533,19 +1364,27 @@ function mainframe.run(config)
     -- @section MAIN DASHBOARD
     local function render()
         ui.setIdConflicts(idConflicts)
-        ui.header("HELIOS", "Central power management")
-        ui.status("System", "ONLINE", colors.lime)
-        ui.status("Computer ID", config.computerId)
-        ui.status("Attached hardware", #devices, #devices > 0 and colors.lime or colors.orange)
+        dashboardButtons = {}
+        ui.header("HELIOS", tr("dashboard.central_power_management", nil, "Central power management"), function()
+            dashboardButtons.reactors = ui.inlineButton(tr("nav.reactors"), colors.red)
+            write(" ")
+            dashboardButtons.turbines = ui.inlineButton(tr("nav.turbines"), colors.blue)
+            write(" ")
+            dashboardButtons.storage = ui.inlineButton(tr("nav.power"), colors.yellow)
+            print("")
+        end)
+        ui.status(tr("common.system"), tr("common.online"), colors.lime)
+        ui.status(tr("dashboard.computer_id", nil, "Computer ID"), config.computerId)
+        ui.status(tr("dashboard.attached_hardware", nil, "Attached hardware"), #devices, #devices > 0 and colors.lime or colors.orange)
         local monitorCount = display.count()
-        ui.status("Monitor output", monitorCount > 0 and (monitorCount .. " MIRRORED") or "NONE",
+        ui.status(tr("dashboard.monitor_output", nil, "Monitor output"), monitorCount > 0 and (monitorCount .. " " .. tv("MIRRORED")) or tv("NONE"),
             monitorCount > 0 and colors.lime or colors.gray)
-        ui.status("Remote terminals", ("%d ONLINE / %d KNOWN"):format(onlineTerminalCount(),
-            (function() local count = 0 for _ in pairs(terminals) do count = count + 1 end return count end)()),
+        ui.status(tr("dashboard.remote_terminals", nil, "Remote terminals"), ("%d %s / %d %s"):format(onlineTerminalCount(), tr("common.online"),
+            (function() local count = 0 for _ in pairs(terminals) do count = count + 1 end return count end)(), tv("KNOWN")),
             onlineTerminalCount() > 0 and colors.lime or colors.gray)
-        ui.status("Discovery", modeName(), maintenance and colors.orange or colors.cyan)
+        ui.status(tr("dashboard.discovery", nil, "Discovery"), tv(modeName()), maintenance and colors.orange or colors.cyan)
         local controlText, controlColour = controlStatus()
-        ui.status("Control", controlText, controlColour)
+        ui.status(tr("dashboard.control", nil, "Control"), tv(controlText), controlColour)
         if registryStale then
             ui.line("Registry may be outdated", colors.orange)
         elseif maintenance then
@@ -565,17 +1404,24 @@ function mainframe.run(config)
             alarmButton = ui.inlineButton("ALARM", alarmColour())
             write(" ")
             silenceButton = ui.inlineButton("SILENCE", colors.gray)
+            if currentAlarm.facilityNodeId then
+                write(" ")
+                scramButton = ui.inlineButton("SCRAM", colors.red)
+            else
+                scramButton = nil
+            end
             print("")
         else
             alarmButton = nil
             silenceButton = nil
-            ui.status("Alarms", config.alarms.enabled and "CLEAR" or "DISABLED",
+            scramButton = nil
+            ui.status(tr("dashboard.alarms", nil, "Alarms"), tv(config.alarms.enabled and "CLEAR" or "DISABLED"),
                 config.alarms.enabled and colors.lime or colors.gray)
         end
 
         -- Keep the controls on fixed bottom rows. Alarm and device text may
         -- consume only the space above this footer, preserving touch hitboxes.
-        local footerRow = math.max(1, height - 2)
+        local footerRow = math.max(1, height - 1)
         local contentRow = select(2, term.getCursorPos())
         local availableRows = math.max(0, footerRow - contentRow)
         if #devices > availableRows then
@@ -583,27 +1429,22 @@ function mainframe.run(config)
         end
         for index = 1, math.min(#devices, availableRows) do
             local device = devices[index]
-            local line = ("%-7s %s"):format(string.upper(device.category), deviceName(device.name))
+            local line = ("%-7s %s"):format(tv(device.category), deviceName(device.name))
             print(string.sub(line, 1, width))
         end
         if #devices > availableRows then
-            print(("+ %d more (run: helios scan)"):format(#devices - availableRows))
+            print(tr("dashboard.more_devices", { count = #devices - availableRows }, "+ {count} more (run: helios scan)"))
         end
         term.setCursorPos(1, footerRow)
-        dashboardButtons = {}
-        dashboardButtons.reactors = ui.inlineButton("REACTORS", colors.red)
+        dashboardButtons.control = ui.inlineButton(tr("dashboard.control", nil, "CONTROL"), colors.lime)
         write(" ")
-        dashboardButtons.turbines = ui.inlineButton("TURBINES", colors.blue)
+        dashboardButtons.settings = ui.inlineButton(tr("nav.settings"), colors.cyan)
         write(" ")
-        dashboardButtons.storage = ui.inlineButton("POWER", colors.yellow)
-        print("")
-        dashboardButtons.control = ui.inlineButton("CONTROL", colors.lime)
-        write(" ")
-        dashboardButtons.settings = ui.inlineButton("SETTINGS", colors.cyan)
+        dashboardButtons.graphical = ui.inlineButton(tr("dashboard.gui", nil, "GUI"), colors.lightGray)
         print("")
         term.setTextColor(colors.gray)
         term.setCursorPos(1, height)
-        write(string.sub("Keyboard: V/G/E/C/A/R/S | Q exit", 1, width))
+        write(string.sub(tr("dashboard.keyboard_help", nil, "Keyboard: B GUI | V/G/E/C/A/R/S | Q exit"), 1, width))
         term.setTextColor(colors.white)
     end
 
@@ -684,6 +1525,9 @@ function mainframe.run(config)
                 local ok, _, reason = reactorAdapter.setActive(reactor,
                     reactor.active ~= true)
                 notice = ok and "Reactor state verified" or tostring(reason)
+                recordEvent("log.operator_reactor_power", ok and "warning" or "critical", "operator",
+                    { device=deviceName(reactor.name), state_key=valueKey(reactor.active ~= true and "ACTIVE" or "OFFLINE") },
+                    ok and nil or { tostring(reason) })
                 pollReactors()
             elseif (event == "key" and (value == keys.z or value == keys.x)) or
                    ui.hit(buttons.allDown, x, y) or ui.hit(buttons.allUp, x, y) then
@@ -693,6 +1537,8 @@ function mainframe.run(config)
                 local ok, _, reason = reactorAdapter.setAllControlRodLevels(
                     reactor, requested)
                 notice = ok and "All rods verified" or tostring(reason)
+                recordEvent("log.operator_reactor_rods", ok and "warning" or "critical", "operator",
+                    { device=deviceName(reactor.name), rods=("%.1f"):format(requested) }, ok and nil or { tostring(reason) })
                 pollReactors()
             else
                 for _, rod in ipairs(buttons.rods) do
@@ -703,6 +1549,9 @@ function mainframe.run(config)
                             reactor, rod.index, rod.level + direction * step)
                         notice = ok and ("Rod %d verified"):format(rod.index + 1) or
                             tostring(reason)
+                        recordEvent("log.operator_reactor_rod", ok and "warning" or "critical", "operator",
+                            { device=deviceName(reactor.name), rod=rod.index + 1,
+                                rods=("%.1f"):format(rod.level + direction * step) }, ok and nil or { tostring(reason) })
                         pollReactors()
                         break
                     end
@@ -789,12 +1638,18 @@ function mainframe.run(config)
                         local change = increase and step or -step
                         local ok, _, reason = turbineAdapter.setFlowLimit(turbine, current + change)
                         notice = ok and "Turbine flow limit verified" or tostring(reason)
+                        recordEvent("log.operator_turbine_flow", ok and "warning" or "critical", "operator",
+                            { device=deviceName(turbine.name), flow=("%.0f"):format(math.max(0, current + change)) },
+                            ok and nil or { tostring(reason) })
                         pollReactors()
                     end
                 elseif (event == "key" and value == keys.p) or ui.hit(buttons.power, x, y) then
                     local ok, _, reason = turbineAdapter.setActive(turbine,
                         turbine.active ~= true)
                     notice = ok and "Turbine state verified" or tostring(reason)
+                    recordEvent("log.operator_turbine_power", ok and "warning" or "critical", "operator",
+                        { device=deviceName(turbine.name), state_key=valueKey(turbine.active ~= true and "ACTIVE" or "OFFLINE") },
+                        ok and nil or { tostring(reason) })
                     pollReactors()
                 end
             end
@@ -910,6 +1765,8 @@ function mainframe.run(config)
                         "Reactors active; governors paused; safety guard arming" or
                         ("Manual armed; reactor activation failed: " ..
                             table.concat(activationErrors, "; "))
+                    recordEvent("log.manual_control_started", activated and "warning" or "critical", "operator",
+                        { reactors=#reactors, turbines=#turbines }, activationErrors)
                     pollReactors()
                     armed = false
                 else
@@ -933,6 +1790,8 @@ function mainframe.run(config)
             elseif ui.hit(buttons.retry, x, y) and #turbines > 0 then
                 turbineGovernor.resetCalibration(governorMemory, config.control,
                     turbines[selected].name)
+                recordEvent("log.turbine_recalibration", "warning", "operator",
+                    { device=deviceName(turbines[selected].name) })
                 configStore.save(config)
                 pollReactors()
             elseif ui.hit(buttons.back, x, y) then return
@@ -1130,22 +1989,27 @@ function mainframe.run(config)
             elseif (event == "key" and value == keys.e) or ui.hit(buttons.enabled, touchX, touchY) then
                 config.alarms.enabled = not config.alarms.enabled
                 saveConfig()
+                recordEvent("log.alarm_setting", "info", "operator",
+                    { setting="audible", value_key=valueKey(config.alarms.enabled and "ENABLED" or "DISABLED") })
             elseif (event == "key" and value == keys.l) or ui.hit(buttons.low, touchX, touchY) then
                 config.alarms.lowFuel = editNumber("Low-fuel warning", config.alarms.lowFuel, 1, 99)
                 if config.alarms.criticalFuel > config.alarms.lowFuel then
                     config.alarms.criticalFuel = config.alarms.lowFuel
                 end
                 saveConfig()
+                recordEvent("log.alarm_setting", "info", "operator", { setting="low_fuel", value=config.alarms.lowFuel .. "%" })
                 restoreTimersAfterTextInput()
             elseif (event == "key" and value == keys.c) or ui.hit(buttons.critical, touchX, touchY) then
                 config.alarms.criticalFuel = editNumber("Critical-fuel warning",
                     config.alarms.criticalFuel, 0, config.alarms.lowFuel)
                 saveConfig()
+                recordEvent("log.alarm_setting", "info", "operator", { setting="critical_fuel", value=config.alarms.criticalFuel .. "%" })
                 restoreTimersAfterTextInput()
             elseif (event == "key" and value == keys.v) or ui.hit(buttons.volume, touchX, touchY) then
                 config.alarms.volume = config.alarms.volume + 0.5
                 if config.alarms.volume > 3 then config.alarms.volume = 0.5 end
                 saveConfig()
+                recordEvent("log.alarm_setting", "info", "operator", { setting="volume", value=config.alarms.volume })
             elseif (event == "key" and value == keys.x) or ui.hit(buttons.test, touchX, touchY) then
                 playSound("minecraft:block.note_block.bell", 0.8, true)
             elseif event == "rednet_message" then
@@ -1169,6 +2033,67 @@ function mainframe.run(config)
 
     local function settings()
         local buttons = {}
+        local accessibilityProfiles = accessibility.profiles()
+        local function networkingSettings()
+            local networkButtons = {}
+            local notice
+            while true do
+                ui.header("NETWORKING", "Multiplayer network isolation")
+                ui.status("Protection", networkSecurity.enabled(config) and "ENABLED" or "DISABLED",
+                    networkSecurity.enabled(config) and colors.lime or colors.gray)
+                ui.status("Network code", networkSecurity.networkId(config), colors.cyan)
+                ui.status("Site", tostring(config.network.siteId or "default"))
+                print("")
+                ui.line("All HELIOS computers must use the same key.", colors.lightGray)
+                ui.line("The key is stored locally and is never displayed here.", colors.lightGray)
+                ui.line("Server permissions remain the strongest protection.", colors.gray)
+                if notice then ui.status("Result", notice, colors.orange) end
+                print("")
+                networkButtons.toggle = ui.button(networkSecurity.enabled(config) and
+                    "DISABLE PROTECTION" or "ENABLE PROTECTION", colors.orange)
+                networkButtons.key = ui.button("ENTER / REPLACE KEY", colors.cyan)
+                networkButtons.generate = ui.button("GENERATE NEW KEY", colors.cyan)
+                networkButtons.back = ui.button("BACK", colors.cyan)
+                local event, value, message, protocol = os.pullEvent()
+                local x, y = ui.eventPoint(event, value, message, protocol)
+                if (event == "key" and value == keys.b) or ui.hit(networkButtons.back, x, y) then
+                    return
+                elseif ui.hit(networkButtons.toggle, x, y) then
+                    if networkSecurity.enabled(config) then
+                        config.network.securityEnabled = false
+                        notice = "Protection disabled; restart all HELIOS computers"
+                    elseif networkSecurity.validKey(config.network.securityKey) then
+                        config.network.securityEnabled = true
+                        notice = "Protection enabled; restart all HELIOS computers"
+                    else
+                        notice = "Enter or generate a key before enabling protection"
+                    end
+                    saveConfig();network.configure(config)
+                    recordEvent("log.network_protection", "warning", "operator",
+                        { state_key=valueKey(networkSecurity.enabled(config) and "ENABLED" or "DISABLED"),
+                            code=networkSecurity.networkId(config) })
+                elseif ui.hit(networkButtons.key, x, y) then
+                    ui.prepare();print("Enter the shared HELIOS key (8-128 characters):");write("> ")
+                    local key = read("*")
+                    if networkSecurity.validKey(key) then
+                        config.network.securityKey = key;config.network.securityEnabled = true
+                        saveConfig();network.configure(config)
+                        notice = "Key saved; restart every HELIOS computer"
+                        recordEvent("log.network_key_changed", "warning", "operator", { code=networkSecurity.networkId(config) })
+                    else notice = "Key rejected: 8-128 characters required" end
+                elseif ui.hit(networkButtons.generate, x, y) then
+                    local key = networkSecurity.generateKey()
+                    ui.prepare();term.setTextColor(colors.yellow)
+                    print("NEW HELIOS PAIRING KEY");term.setTextColor(colors.white);print("");print(key);print("")
+                    print("Write this down. Press ENTER after copying it.");read()
+                    config.network.securityKey = key;config.network.securityEnabled = true
+                    saveConfig();network.configure(config)
+                    notice = "New key saved; restart every HELIOS computer"
+                    recordEvent("log.network_key_changed", "warning", "operator", { code=networkSecurity.networkId(config) })
+                elseif event == "rednet_message" then handleNetwork(value, message, protocol)
+                end
+            end
+        end
         local function changeTimeout(direction)
             local currentIndex = 1
             for index, timeout in ipairs(timeoutChoices) do
@@ -1192,7 +2117,13 @@ function mainframe.run(config)
             ui.status("Maintenance timeout", math.floor(config.discovery.maintenanceTimeout / 60) .. " minutes")
             ui.status("Current mode", modeName(), maintenance and colors.orange or colors.white)
             ui.status("Peripheral names", config.ui.showPeripheralNames and "SHOWN" or "HIDDEN")
+            ui.status(tr("accessibility.colour_profile", nil, "Colour profile"), string.upper(config.ui.accessibilityProfile:gsub("_", " ")), colors.cyan)
+            ui.status(tr("accessibility.status_symbols", nil, "Status symbols"), config.ui.statusSymbols and tr("accessibility.enabled", nil, "ENABLED") or tr("accessibility.disabled", nil, "DISABLED"),
+                config.ui.statusSymbols and colors.lime or colors.gray)
             ui.status("Power display", config.power.unit .. " / " .. string.upper(config.power.numberFormat))
+            local selectedGui = guiLoader.resolve(config.ui.renderer, config.version)
+            ui.status("Graphical interface", selectedGui and selectedGui.name or
+                (tostring(config.ui.renderer) .. " (UNAVAILABLE)"), selectedGui and colors.cyan or colors.orange)
             if registryStale then
                 ui.status("Registry", "OUTDATED", colors.orange)
             end
@@ -1206,18 +2137,35 @@ function mainframe.run(config)
             buttons.timeoutNext = ui.inlineButton("TIMEOUT >", colors.cyan)
             print("")
             if maintenance then
-                buttons.maintenance = ui.button("FINISH MAINTENANCE", colors.orange)
+                buttons.maintenance = ui.inlineButton("FINISH MAINTENANCE", colors.orange)
             else
-                buttons.maintenance = ui.button("BEGIN MAINTENANCE", colors.orange)
+                buttons.maintenance = ui.inlineButton("BEGIN MAINTENANCE", colors.orange)
             end
+            write(" ")
+            buttons.refreshFacilities = ui.inlineButton("REFRESH FACILITIES", colors.cyan)
+            print("")
             buttons.naming = ui.inlineButton("NAME DEVICES", colors.cyan)
             write(" ")
             buttons.power = ui.inlineButton("POWER DISPLAY", colors.cyan)
             print("")
             buttons.alarms = ui.inlineButton("ALARM SETTINGS", colors.cyan)
             write(" ")
-            buttons.back = ui.inlineButton("BACK", colors.cyan)
+            buttons.gui = ui.inlineButton("GUI MODULE", colors.cyan)
             print("")
+            buttons.palette = ui.inlineButton(tr("accessibility.colour_button", nil, "COLOUR PROFILE"), colors.cyan)
+            write(" ")
+            buttons.symbols = ui.inlineButton(tr("accessibility.symbols_button", nil, "STATUS SYMBOLS"), colors.cyan)
+            print("")
+            buttons.network = ui.inlineButton("NETWORKING", colors.cyan)
+            write(" ")
+            if fs.exists("/helios/core/log_viewer.lua") then
+                buttons.logs = ui.inlineButton(tr("log.button", nil, "EVENT VIEWER"), colors.cyan)
+            end
+            write(" ")
+            buttons.back = ui.inlineButton(tr("common.back", nil, "BACK"), colors.cyan)
+            -- BACK occupies the last row on a 19-line mirrored terminal. Do not
+            -- print a trailing newline here: CC:Tweaked would scroll the visible
+            -- page up while leaving every recorded touch target one row lower.
         end
 
         while true do
@@ -1240,6 +2188,10 @@ function mainframe.run(config)
                 startMaintenance()
             elseif ((event == "key" and value == keys.f) or ui.hit(buttons.maintenance, touchX, touchY)) and maintenance then
                 stopMaintenance()
+            elseif ui.hit(buttons.refreshFacilities, touchX, touchY) then
+                local removed = refreshFacilities()
+                recordEvent("Facility refresh", "info", "operator",
+                    { count = removed, message = tostring(removed) .. " offline facilities removed" })
             elseif (event == "key" and value == keys.h) or ui.hit(buttons.names, touchX, touchY) then
                 config.ui.showPeripheralNames = not config.ui.showPeripheralNames
                 saveConfig()
@@ -1249,6 +2201,115 @@ function mainframe.run(config)
                 powerSettings()
             elseif (event == "key" and value == keys.a) or ui.hit(buttons.alarms, touchX, touchY) then
                 alarmSettings()
+            elseif buttons.logs and ui.hit(buttons.logs, touchX, touchY) then
+                dofile("/helios/core/log_viewer.lua").run(config)
+                restoreTimersAfterTextInput()
+            elseif ui.hit(buttons.palette, touchX, touchY) then
+                local current = 1
+                for index, profile in ipairs(accessibilityProfiles) do
+                    if profile == config.ui.accessibilityProfile then current = index break end
+                end
+                config.ui.accessibilityProfile = accessibilityProfiles[(current % #accessibilityProfiles) + 1]
+                saveConfig(); accessibility.apply(term.current(), config)
+            elseif ui.hit(buttons.symbols, touchX, touchY) then
+                config.ui.statusSymbols = not config.ui.statusSymbols
+                saveConfig(); ui.configure(config); gui.configure(config)
+            elseif ui.hit(buttons.network, touchX, touchY) then
+                networkingSettings()
+            elseif (event == "key" and value == keys.g) or ui.hit(buttons.gui, touchX, touchY) then
+                local modules = guiLoader.scan(config.version)
+                local index = 1
+                for moduleIndex, module in ipairs(modules) do
+                    if module.id == config.ui.renderer then index = moduleIndex break end
+                end
+                while true do
+                    ui.header(tr("gui.modules_title", nil, "GUI MODULES"),
+                        tr("gui.modules_subtitle", nil, "Installed graphical interfaces"))
+                    local module = modules[index]
+                    ui.status(tr("gui.selected", nil, "Selected"), module.name, colors.cyan)
+                    ui.status(tr("gui.module_id", nil, "Module ID"), module.id)
+                    ui.status(tr("gui.minimum_display", nil, "Minimum display"), ("%dx%d characters"):format(
+                        module.minimumWidth or 1, module.minimumHeight or 1))
+                    print("")
+                    local previous = ui.inlineButton(tr("gui.previous", nil, "< PREVIOUS"), colors.cyan)
+                    write(" ")
+                    local nextButton = ui.inlineButton(tr("gui.next", nil, "NEXT >"), colors.cyan)
+                    print("")
+                    local apply = ui.inlineButton(tr("gui.use", nil, "USE THIS GUI"), colors.lime)
+                    write(" ")
+                    local back = ui.inlineButton(tr("common.back", nil, "BACK"), colors.cyan)
+                    print("")
+                    local install = ui.inlineButton(tr("gui.install_github", nil, "INSTALL FROM GITHUB"), colors.orange)
+                    print("")
+                    local subEvent, subValue, subMessage, subProtocol = os.pullEvent()
+                    local sx, sy = ui.eventPoint(subEvent, subValue, subMessage, subProtocol)
+                    if (subEvent == "key" and subValue == keys.b) or ui.hit(back, sx, sy) then break
+                    elseif (subEvent == "key" and subValue == keys.left) or ui.hit(previous, sx, sy) then
+                        index = ((index - 2) % #modules) + 1
+                    elseif (subEvent == "key" and subValue == keys.right) or ui.hit(nextButton, sx, sy) then
+                        index = (index % #modules) + 1
+                    elseif (subEvent == "key" and subValue == keys.enter) or ui.hit(apply, sx, sy) then
+                        config.ui.renderer = module.id
+                        saveConfig()
+                        break
+                    elseif ui.hit(install, sx, sy) then
+                        ui.prepare()
+                        print(tr("gui.install_title", nil, "INSTALL GUI FROM GITHUB"))
+                        print("")
+                        print(tr("gui.paste_folder", nil, "Paste the GitHub folder link containing manifest.lua."))
+                        print(tr("gui.example", nil, "Example:"))
+                        print("https://github.com/owner/repository/tree/main/gui-name")
+                        print("")
+                        write("> ")
+                        local source = read()
+                        source = source:gsub("^%s+", ""):gsub("%s+$", "")
+                        if source ~= "" then
+                            print("")
+                            print(tr("gui.inspecting", nil, "Inspecting GUI module..."))
+                            local preview, previewReason = guiLoader.preview(source, config.version)
+                            if preview then
+                                print(tr("gui.name", nil, "Name") .. ": " .. preview.name)
+                                print(tr("gui.version", nil, "Version") .. ": " .. preview.version)
+                                print(tr("gui.module_id", nil, "Module ID") .. ": " .. preview.id)
+                                print(tr("gui.download", nil, "Download") .. ": " .. tostring(preview.downloadBytes or 0) .. " bytes")
+                                print(tr("gui.source", nil, "Source") .. ": " .. tostring(preview.sourceUrl or source))
+                                print(tr("gui.trust_warning", nil,
+                                    "Only install GUIs from developers you trust. GUI code runs on this computer."))
+                                print("")
+                                print(tr("gui.confirm", nil, "Install this GUI? Type YES to confirm."))
+                                write("> ")
+                                local answer = string.upper(read() or "")
+                                if answer == "YES" or answer == "SI" or answer == "JA" or
+                                   answer == "OUI" or answer == "AYE" then
+                                    local installed, installReason = guiLoader.installPreview(preview, config.version)
+                                    if installed then
+                                        print(tr("gui.installed", { name = installed.name }, "Installed {name}."))
+                                        modules = guiLoader.scan(config.version)
+                                        for moduleIndex, candidate in ipairs(modules) do
+                                            if candidate.id == installed.id then index = moduleIndex break end
+                                        end
+                                    else
+                                        print(tr("gui.install_failed", { reason = tostring(installReason) },
+                                            "Installation failed: {reason}"))
+                                    end
+                                else
+                                    print(tr("gui.install_cancelled", nil, "Installation cancelled."))
+                                end
+                            else
+                                print(tr("gui.cannot_install", { reason = tostring(previewReason) },
+                                    "Cannot install this GUI: {reason}"))
+                            end
+                        else
+                            print(tr("gui.install_cancelled", nil, "Installation cancelled."))
+                        end
+                        print(tr("gui.return", nil, "Press ENTER to return to GUI Modules."))
+                        read()
+                        restoreTimersAfterTextInput()
+                    elseif subEvent == "rednet_message" then handleNetwork(subValue, subMessage, subProtocol)
+                    elseif subEvent == "timer" and subValue == reactorTimer then
+                        pollReactors(); broadcastSnapshots(); reactorTimer = os.startTimer(1)
+                    end
+                end
             elseif event == "rednet_message" then
                 handleNetwork(value, message, protocol)
             elseif event == "peripheral" or event == "peripheral_detach" then
@@ -1271,6 +2332,19 @@ function mainframe.run(config)
         end
     end
 
+    local function facilityHeader(role, subtitle)
+        local buttons = {}
+        ui.header(role, subtitle, function()
+            buttons.reactors = ui.inlineButton("REACTORS", colors.red)
+            write(" ")
+            buttons.turbines = ui.inlineButton("TURBINES", colors.blue)
+            write(" ")
+            buttons.storage = ui.inlineButton("POWER", colors.yellow)
+            print("")
+        end)
+        return buttons
+    end
+
     -- @section REACTOR VIEW AND CALIBRATION
     local function reactorView()
         local selected = 1
@@ -1280,6 +2354,14 @@ function mainframe.run(config)
         local backButton
         local calibrationButton
         local notice
+        local navigationButtons = {}
+
+        local function displayedReactors()
+            local result = {}
+            for _, reactor in ipairs(reactors) do result[#result + 1] = reactor end
+            for _, reactor in ipairs(facilityReactorViews()) do result[#result + 1] = reactor end
+            return result
+        end
 
         local function formatValue(value, suffix)
             if value == nil then return "N/A" end
@@ -1529,17 +2611,57 @@ function mainframe.run(config)
         end
 
         local function draw()
-            ui.header("REACTORS", "Live telemetry and steam governor")
-            if #reactors == 0 then
+            navigationButtons = facilityHeader("REACTORS", "Live telemetry and steam governor")
+            local reactorList = displayedReactors()
+            if #reactorList == 0 then
                 ui.status("Status", "NO REACTORS FOUND", colors.orange)
                 print("")
                 previousButton, nextButton, viewSilenceButton, calibrationButton = nil, nil, nil, nil
                 backButton = ui.button("BACK", colors.cyan)
                 return
             end
-            if selected > #reactors then selected = #reactors end
-            local reactor = reactors[selected]
-            ui.status("Reactor", ("%d/%d %s"):format(selected, #reactors, deviceName(reactor.name)), colors.cyan)
+            if selected > #reactorList then selected = #reactorList end
+            local reactor = reactorList[selected]
+            ui.status("Reactor", ("%d/%d %s"):format(selected, #reactorList, deviceName(reactor.name)), colors.cyan)
+            if reactor.facility then
+                local function ratio(value, maximum)
+                    value, maximum = tonumber(value), tonumber(maximum)
+                    if not value or not maximum or maximum <= 0 then return nil end
+                    return math.max(0, math.min(100, value / maximum * 100))
+                end
+                ui.status("Type", "DRACONIC / REMOTE GUARDIAN", colors.magenta)
+                ui.status("Authority", "READ-ONLY / LOCAL GUARDIAN", colors.lightGray)
+                ui.status("Link", reactor.online and "ONLINE" or "STALE",
+                    reactor.online and colors.lime or colors.orange)
+                ui.status("State", string.upper(tostring(reactor.state or "UNKNOWN")), colors.white)
+                ui.status("Generation", powerFormat.power(reactor.generationRate,
+                    config.power, true), colors.cyan)
+                ui.status("Core", formatValue(reactor.temperature, " C"), colors.orange)
+                ui.status("Field", formatValue(ratio(reactor.fieldStrength,
+                    reactor.maxFieldStrength), "%"))
+                ui.status("Saturation", formatValue(ratio(reactor.energySaturation,
+                    reactor.maxEnergySaturation), "%"))
+                ui.status("Fuel conversion", formatValue(ratio(reactor.fuelConversion,
+                    reactor.maxFuelConversion), "%"))
+                ui.status("Field gate", powerFormat.power(reactor.fieldGate,
+                    config.power, true), colors.lime)
+                ui.status("Export gate", powerFormat.power(reactor.exportGate,
+                    config.power, true), colors.lime)
+                ui.status("Guardian", tostring(reactor.mode or "UNKNOWN") .. " / " ..
+                    tostring(reactor.request or "UNKNOWN"), colors.orange)
+                ui.status("Version", tostring(reactor.softwareVersion or "UNKNOWN"), colors.lightGray)
+                print("")
+                previousButton = ui.inlineButton("< PREVIOUS", colors.cyan)
+                write(" ")
+                nextButton = ui.inlineButton("NEXT >", colors.cyan)
+                write(" ")
+                backButton = ui.inlineButton("BACK", colors.cyan)
+                print("")
+                calibrationButton = nil
+                viewSilenceButton = nil
+                if notice then ui.status("Result", notice, colors.orange) end
+                return
+            end
             ui.status("Mode", string.upper(reactor.mode or "unknown"), reactor.mode == "unknown" and colors.orange or colors.lime)
             if reactor.error then
                 ui.status("Telemetry", reactor.error, colors.red)
@@ -1591,7 +2713,7 @@ function mainframe.run(config)
             write(" ")
             backButton = ui.inlineButton("BACK", colors.cyan)
             print("")
-            local selectedReactor = reactors[selected]
+            local selectedReactor = reactorList[selected]
             calibrationButton = selectedReactor and ui.button("CALIBRATION STATUS",
                 selectedReactor.mode == "steam" and colors.lime or colors.gray) or nil
             if notice then ui.status("Result", notice, colors.orange) end
@@ -1601,21 +2723,36 @@ function mainframe.run(config)
             draw()
             local event, value, x, y = os.pullEvent()
             if event == "key" and value == keys.b then
-                return
-            elseif event == "key" and value == keys.left and #reactors > 0 then
-                selected = ((selected - 2) % #reactors) + 1
-            elseif event == "key" and value == keys.right and #reactors > 0 then
-                selected = (selected % #reactors) + 1
+                return "dashboard"
+            elseif event == "key" and value == keys.v then
+                return "reactors"
+            elseif event == "key" and value == keys.g then
+                return "turbines"
+            elseif event == "key" and value == keys.e then
+                return "storage"
+            elseif event == "key" and value == keys.left and #displayedReactors() > 0 then
+                selected = ((selected - 2) % #displayedReactors()) + 1
+            elseif event == "key" and value == keys.right and #displayedReactors() > 0 then
+                selected = (selected % #displayedReactors()) + 1
             elseif (event == "mouse_click" or event == "monitor_touch") and ui.hit(viewSilenceButton, x, y) then
                 silenceCurrentAlarm()
-            elseif (event == "mouse_click" or event == "monitor_touch") and ui.hit(previousButton, x, y) and #reactors > 0 then
-                selected = ((selected - 2) % #reactors) + 1
-            elseif (event == "mouse_click" or event == "monitor_touch") and ui.hit(nextButton, x, y) and #reactors > 0 then
-                selected = (selected % #reactors) + 1
-            elseif (event == "mouse_click" or event == "monitor_touch") and ui.hit(backButton, x, y) then
-                return
             elseif (event == "mouse_click" or event == "monitor_touch") and
-                   ui.hit(calibrationButton, x, y) and #reactors > 0 then
+                   ui.hit(navigationButtons.reactors, x, y) then
+                return "reactors"
+            elseif (event == "mouse_click" or event == "monitor_touch") and
+                   ui.hit(navigationButtons.turbines, x, y) then
+                return "turbines"
+            elseif (event == "mouse_click" or event == "monitor_touch") and
+                   ui.hit(navigationButtons.storage, x, y) then
+                return "storage"
+            elseif (event == "mouse_click" or event == "monitor_touch") and ui.hit(previousButton, x, y) and #displayedReactors() > 0 then
+                selected = ((selected - 2) % #displayedReactors()) + 1
+            elseif (event == "mouse_click" or event == "monitor_touch") and ui.hit(nextButton, x, y) and #displayedReactors() > 0 then
+                selected = (selected % #displayedReactors()) + 1
+            elseif (event == "mouse_click" or event == "monitor_touch") and ui.hit(backButton, x, y) then
+                return "dashboard"
+            elseif (event == "mouse_click" or event == "monitor_touch") and
+                   ui.hit(calibrationButton, x, y) and selected <= #reactors then
                 local reactor = reactors[selected]
                 local enabledHere = false
                 if reactor.mode == "steam" and not maintenance then
@@ -1652,7 +2789,8 @@ function mainframe.run(config)
     -- @section TURBINE VIEW
     local function turbineView()
         local selected = 1
-        local previousButton, nextButton, backButton
+        local previousButton, nextButton, backButton, idleButton
+        local navigationButtons = {}
 
         local function formatValue(value, suffix)
             if value == nil then return "N/A" end
@@ -1660,40 +2798,49 @@ function mainframe.run(config)
         end
 
         local function draw()
-            ui.header("TURBINES", "Live telemetry and governor plan")
+            navigationButtons = facilityHeader(tr("nav.turbines"), tr("dashboard.turbine_subtitle", nil, "Live telemetry and governor plan"))
             if #turbines == 0 then
                 ui.status("Status", "NO TURBINES FOUND", colors.orange)
                 print("")
-                previousButton, nextButton = nil, nil
+                previousButton, nextButton, idleButton = nil, nil, nil
                 backButton = ui.button("BACK", colors.cyan)
                 return
             end
             if selected > #turbines then selected = #turbines end
             local turbine = turbines[selected]
-            ui.status("Turbine", ("%d/%d %s"):format(selected, #turbines, deviceName(turbine.name)), colors.cyan)
+            ui.status(tr("dashboard.turbine", nil, "Turbine"), ("%d/%d %s"):format(selected, #turbines, deviceName(turbine.name)), colors.cyan)
             if turbine.error then
                 ui.status("Telemetry", turbine.error, colors.red)
             else
-                ui.status("State", turbine.active == true and "ACTIVE" or turbine.active == false and "OFFLINE" or "UNKNOWN",
+                ui.status(tr("common.state"), tv(turbine.active == true and "ACTIVE" or turbine.active == false and "OFFLINE" or "UNKNOWN"),
                     turbine.active == true and colors.lime or colors.orange)
-                ui.status("Rotor speed", formatValue(turbine.rotorSpeed, " RPM"), colors.cyan)
+                ui.status(tr("common.rotor_speed"), formatValue(turbine.rotorSpeed, " RPM"), colors.cyan)
                 local plan = turbine.governor or {}
-                ui.status("Governor", (plan.state or "WAITING") .. " / " ..
-                    (plan.actuatorState or "WAITING"),
+                ui.status(tr("common.governor"), tv(plan.state or "WAITING") .. " / " ..
+                    tv(plan.actuatorState or "WAITING"),
                     (plan.trusted == false or plan.actuatorState == "FAULT" or
                         plan.state == "CALIBRATION FAILED") and colors.red or colors.lime)
-                ui.status("Power output", powerFormat.power(turbine.energyProduction, config.power, true), colors.cyan)
-                ui.status("Energy buffer", formatValue(turbine.energyPercent, "%"))
+                ui.status(tr("common.power_output"), powerFormat.power(turbine.energyProduction, config.power, true), colors.cyan)
+                ui.status(tr("common.energy_buffer"), formatValue(turbine.energyPercent, "%"))
                 if plan.currentFlow ~= nil and plan.recommendedFlow ~= nil then
-                    ui.status("Flow actual/set/plan", ("%s / %.0f -> %.0f"):format(
+                    ui.status(tr("dashboard.flow_plan", nil, "Flow actual/set/plan"), ("%s / %.0f -> %.0f"):format(
                         plan.actualFlow and ("%.0f"):format(plan.actualFlow) or "N/A",
                         plan.currentFlow, plan.recommendedFlow), colors.cyan)
                 else
-                    ui.status("Flow actual/set/plan", "N/A / HOLD", colors.gray)
+                    ui.status(tr("dashboard.flow_plan", nil, "Flow actual/set/plan"), "N/A / " .. tv("HOLD"), colors.gray)
                 end
-                ui.status("Tanks in / out", formatValue(turbine.inputPercent, "%") .. " / " ..
+                ui.status(tr("dashboard.tanks_in_out", nil, "Tanks in / out"), formatValue(turbine.inputPercent, "%") .. " / " ..
                     formatValue(turbine.outputPercent, "%"))
-                ui.status("Inductor", turbine.inductorEngaged == true and "ENGAGED" or turbine.inductorEngaged == false and "DISENGAGED" or "N/A")
+                ui.status(tr("common.inductor"), tv(turbine.inductorEngaged == true and "ENGAGED" or turbine.inductorEngaged == false and "DISENGAGED" or "N/A"))
+                local profile = (config.control.turbineProfiles or {})[tostring(turbine.name)]
+                if type(profile) == "table" and profile.calibrated == true then
+                    idleButton = ui.button(profile.assistedIdle == true and
+                        "STEAM-ASSISTED IDLE: ENABLED" or
+                        "STEAM-ASSISTED IDLE: DISABLED",
+                        profile.assistedIdle == true and colors.lime or colors.gray)
+                else
+                    idleButton = nil
+                end
             end
             print("")
             previousButton = ui.inlineButton("< PREVIOUS", colors.cyan)
@@ -1709,7 +2856,13 @@ function mainframe.run(config)
             local event, value, message, protocol = os.pullEvent()
             local touchX, touchY = ui.eventPoint(event, value, message, protocol)
             if event == "key" and value == keys.b then
-                return
+                return "dashboard"
+            elseif event == "key" and value == keys.v then
+                return "reactors"
+            elseif event == "key" and value == keys.g then
+                return "turbines"
+            elseif event == "key" and value == keys.e then
+                return "storage"
             elseif event == "key" and value == keys.left and #turbines > 0 then
                 selected = ((selected - 2) % #turbines) + 1
             elseif event == "key" and value == keys.right and #turbines > 0 then
@@ -1718,8 +2871,21 @@ function mainframe.run(config)
                 selected = ((selected - 2) % #turbines) + 1
             elseif ui.hit(nextButton, touchX, touchY) and #turbines > 0 then
                 selected = (selected % #turbines) + 1
+            elseif ui.hit(idleButton, touchX, touchY) and #turbines > 0 then
+                local name = tostring(turbines[selected].name)
+                local profile = (config.control.turbineProfiles or {})[name]
+                if type(profile) == "table" and profile.calibrated == true then
+                    profile.assistedIdle = profile.assistedIdle ~= true
+                    configStore.save(config)
+                end
+            elseif ui.hit(navigationButtons.reactors, touchX, touchY) then
+                return "reactors"
+            elseif ui.hit(navigationButtons.turbines, touchX, touchY) then
+                return "turbines"
+            elseif ui.hit(navigationButtons.storage, touchX, touchY) then
+                return "storage"
             elseif ui.hit(backButton, touchX, touchY) then
-                return
+                return "dashboard"
             elseif event == "rednet_message" then
                 handleNetwork(value, message, protocol)
             elseif event == "peripheral" or event == "peripheral_detach" then
@@ -1742,6 +2908,7 @@ function mainframe.run(config)
     local function storageView()
         local selected = 1
         local previousButton, nextButton, backButton
+        local navigationButtons = {}
 
         local function formatPercent(value)
             if value == nil then return "N/A" end
@@ -1756,7 +2923,7 @@ function mainframe.run(config)
         end
 
         local function draw()
-            ui.header("ENERGY STORAGE", "Universal read-only telemetry")
+            navigationButtons = facilityHeader(tr("dashboard.energy_storage", nil, "ENERGY STORAGE"), tr("dashboard.storage_subtitle", nil, "Universal read-only telemetry"))
             if #storages == 0 then
                 ui.status("Status", "NO SUPPORTED STORAGE FOUND", colors.orange)
                 print("")
@@ -1767,28 +2934,28 @@ function mainframe.run(config)
             end
             if selected > #storages then selected = #storages end
             local storage = storages[selected]
-            ui.status("Storage", ("%d/%d %s"):format(selected, #storages, deviceName(storage.name)), colors.cyan)
-            ui.status("Driver", storage.adapterName or "UNKNOWN", storage.fallback and colors.orange or colors.lime)
+            ui.status(tr("dashboard.storage", nil, "Storage"), ("%d/%d %s"):format(selected, #storages, deviceName(storage.name)), colors.cyan)
+            ui.status(tr("common.driver"), storage.adapterName or tv("UNKNOWN"), storage.fallback and colors.orange or colors.lime)
             if storage.error then
                 ui.status("Telemetry", storage.error, colors.red)
             else
-                ui.status("Charge", formatPercent(storage.percent), colors.cyan)
-                ui.status("Stored", powerFormat.power(storage.stored, config.power, false) .. " / " .. powerFormat.power(storage.capacity, config.power, false))
-                ui.status("Input", powerFormat.power(storage.input, config.power, true))
-                ui.status("Output", powerFormat.power(storage.output, config.power, true))
-                ui.status("Net", signedPower(storage.net), storage.net and (storage.net > 0 and colors.lime or storage.net < 0 and colors.orange or colors.white) or colors.gray)
-                ui.status("State", storage.state or "UNKNOWN", storage.state == "CHARGING" and colors.lime or storage.state == "DRAINING" and colors.orange or colors.white)
+                ui.status(tr("common.charge"), formatPercent(storage.percent), colors.cyan)
+                ui.status(tr("common.stored"), powerFormat.power(storage.stored, config.power, false) .. " / " .. powerFormat.power(storage.capacity, config.power, false))
+                ui.status(tr("common.input"), powerFormat.power(storage.input, config.power, true))
+                ui.status(tr("common.output"), powerFormat.power(storage.output, config.power, true))
+                ui.status(tr("common.net"), signedPower(storage.net), storage.net and (storage.net > 0 and colors.lime or storage.net < 0 and colors.orange or colors.white) or colors.gray)
+                ui.status(tr("common.state"), tv(storage.state or "UNKNOWN"), storage.state == "CHARGING" and colors.lime or storage.state == "DRAINING" and colors.orange or colors.white)
                 if storage.state == "CHARGING" then
-                    ui.status("Full in", storageAdapter.formatETA(storage))
+                    ui.status(tr("dashboard.full_in", nil, "Full in"), storageAdapter.formatETA(storage))
                 elseif storage.state == "DRAINING" then
                     ui.status("Empty in", storageAdapter.formatETA(storage))
                 end
                 local details = storage.details or {}
                 if details.transferCap ~= nil then
-                    ui.status("Max I/O", powerFormat.power(details.transferCap, config.power, true))
+                    ui.status(tr("dashboard.max_io", nil, "Max I/O"), powerFormat.power(details.transferCap, config.power, true))
                 end
                 if details.cells ~= nil or details.providers ~= nil then
-                    ui.status("Matrix", ("%s cells / %s providers"):format(tostring(details.cells or "?"), tostring(details.providers or "?")))
+                    ui.status(tr("dashboard.matrix", nil, "Matrix"), tr("dashboard.matrix_value", { cells = tostring(details.cells or "?"), providers = tostring(details.providers or "?") }, "{cells} cells / {providers} providers"))
                 end
             end
             print("")
@@ -1805,7 +2972,13 @@ function mainframe.run(config)
             local event, value, message, protocol = os.pullEvent()
             local touchX, touchY = ui.eventPoint(event, value, message, protocol)
             if event == "key" and value == keys.b then
-                return
+                return "dashboard"
+            elseif event == "key" and value == keys.v then
+                return "reactors"
+            elseif event == "key" and value == keys.g then
+                return "turbines"
+            elseif event == "key" and value == keys.e then
+                return "storage"
             elseif event == "key" and value == keys.left and #storages > 0 then
                 selected = ((selected - 2) % #storages) + 1
             elseif event == "key" and value == keys.right and #storages > 0 then
@@ -1814,8 +2987,14 @@ function mainframe.run(config)
                 selected = ((selected - 2) % #storages) + 1
             elseif ui.hit(nextButton, touchX, touchY) and #storages > 0 then
                 selected = (selected % #storages) + 1
+            elseif ui.hit(navigationButtons.reactors, touchX, touchY) then
+                return "reactors"
+            elseif ui.hit(navigationButtons.turbines, touchX, touchY) then
+                return "turbines"
+            elseif ui.hit(navigationButtons.storage, touchX, touchY) then
+                return "storage"
             elseif ui.hit(backButton, touchX, touchY) then
-                return
+                return "dashboard"
             elseif event == "rednet_message" then
                 handleNetwork(value, message, protocol)
             elseif event == "peripheral" or event == "peripheral_detach" then
@@ -1834,17 +3013,502 @@ function mainframe.run(config)
         end
     end
 
+    -- @section READ-ONLY GRAPHICAL INTERFACE
+    local function graphicalView()
+        local page = "overview"
+        local selected = { reactors = 1, turbines = 1, storage = 1 }
+        local buttons = {}
+        local customState, customButtons, customManifest = {}, {}, nil
+        local customRenderer
+        local scramButtons, monitorScramButtons = {}, {}
+        local scramTimer = scramState.phase~="normal" and os.startTimer(1) or nil
+        local function scramOverlay()
+            local info=masterScram.summary(scramState,network.now())
+            masterScram.banner(gui,language,info)
+            return masterScram.toolbar(gui,language,info,scramAllowed())
+        end
+        local function scramAction(action)
+            local now=network.now()
+            if action=="arm" and scramAllowed() and masterScram.arm(scramState,now) then
+                recordEvent("scram.log_armed","warning","operator")
+            elseif action=="start" and scramAllowed() and masterScram.start(scramState,now) then
+                recordEvent("scram.log_pending","warning","operator")
+            elseif action=="abort" and masterScram.abort(scramState,now) then
+                recordEvent("scram.log_aborted","info","operator")
+                playSound("minecraft:block.note_block.pling",1.5)
+            elseif action=="silence" then
+                scramState.silenced=true
+            elseif action=="reset" and scramAllowed() then
+                masterScram.armReset(scramState,now)
+            elseif action=="resume" and scramAllowed() then
+                rescan()
+                pollReactors()
+                if scramAllowed() and scramState.resetUntil and
+                   masterScram.summary(scramState,network.now()).status=="complete" then
+                    returnToAutomatic(tr("scram.log_reset"),false)
+                    if configStore.save(config) and masterScram.resume(scramState,network.now()) then
+                        governorMemory=turbineGovernor.new()
+                        reactorGovernorMemory=reactorGovernor.new()
+                        for _,facility in pairs(facilities) do
+                            facility.commandDesiredKey=nil
+                        end
+                        recordEvent("scram.log_reset","warning","operator")
+                    end
+                end
+            end
+            if scramTick() then pcall(rescan);pollReactors() end
+            broadcastSnapshots()
+            if scramState.phase~="normal" and not scramTimer then scramTimer=os.startTimer(1) end
+        end
+        local function scramInput(event,value,x,y)
+            local active=scramState.phase~="normal"
+            if event=="key" then
+                if value==keys.f8 then
+                    if not active then scramAction("arm")
+                    elseif scramState.phase=="armed" or scramState.phase=="pending" then scramAction("abort")
+                    elseif scramState.phase=="latched" then scramAction("reset") end
+                    return true
+                elseif value==keys.f9 and active then
+                    if scramState.phase=="armed" then scramAction("start")
+                    elseif scramState.phase=="latched" then scramAction("resume") end
+                    return true
+                elseif active and (value==keys.a or value==keys.q) then return true end
+            elseif event=="mouse_click" or event=="monitor_touch" then
+                local hitboxes=event=="monitor_touch" and monitorScramButtons or scramButtons
+                for action,button in pairs(hitboxes) do
+                    if gui.hit(button,x,y) then scramAction(action);return true end
+                end
+                if active and y==3 then return true end
+                if active and event=="monitor_touch" and customRenderer and gui.hit(customButtons.advanced,x,y) then return true end
+                if active and gui.hit(buttons.advanced,x,y) then return true end
+            end
+            return false
+        end
+        local function displayedReactors()
+            local result = {}
+            for _, reactor in ipairs(reactors) do result[#result + 1] = reactor end
+            for _, reactor in ipairs(facilityReactorViews()) do result[#result + 1] = reactor end
+            return result
+        end
+
+        local function reloadCustomRenderer()
+            customRenderer, customManifest = nil, nil
+            local width, height = display.monitorSize()
+            if width then
+                customRenderer, customManifest = guiLoader.load(config.ui.renderer,
+                    config.version, width, height)
+            end
+        end
+        reloadCustomRenderer()
+
+        local function readiness()
+            if #idConflicts > 0 then return "FAULT", "DUPLICATE COMPUTER ID", colors.red end
+            if authority.needsSelection(authorityState) then
+                return "AUTHORITY", "MULTIPLE MAINFRAMES - SELECT ONE", colors.orange
+            end
+            if not authority.canControl(authorityState) then
+                local peer = authority.controllingPeer(authorityState)
+                return "MONITORING", peer and ("CONTROLLED BY MAINFRAME " .. peer.id) or
+                    "AUTOMATIC CONTROL DISABLED", colors.cyan
+            end
+            local alarmLevel = currentAlarm and tonumber(currentAlarm.level) or nil
+            if currentAlarm and alarmLevel and alarmLevel >= 3 then
+                return "FAULT", currentAlarm.message, colors.red
+            end
+            if currentAlarm then return "WARNING", currentAlarm.message, colors.orange end
+            for _, reactor in ipairs(reactors) do
+                local state = string.upper(tostring(reactor.governor and reactor.governor.state or ""))
+                if string.find(state, "CALIBRAT", 1, true) then
+                    return "CALIBRATING", deviceName(reactor.name), colors.orange
+                end
+            end
+            for _, turbine in ipairs(turbines) do
+                local state = string.upper(tostring(turbine.governor and turbine.governor.state or ""))
+                if string.find(state, "CALIBRAT", 1, true) or
+                   string.find(state, "SPOOL", 1, true) or
+                   string.find(state, "PRIM", 1, true) then
+                    return "CALIBRATING", deviceName(turbine.name) .. " - " .. state, colors.orange
+                end
+            end
+            if #reactors == 0 and #turbines == 0 and #storages == 0 then
+                return "STARTING", "WAITING FOR PLANT TELEMETRY", colors.orange
+            end
+            local controlText = select(1, controlStatus())
+            if string.find(controlText, "WAITING", 1, true) then
+                return "STARTING", controlText, colors.orange
+            end
+            return "READY", controlText, colors.lime
+        end
+
+        local function header(title)
+            gui.prepare()
+            local width = select(1, term.getSize())
+            local version = "v" .. tostring(config.version)
+            gui.text(1, 1, language.fit("dashboard.screen_title", math.max(1, width - #version - 1), { title = title }, "HELIOS // {title}"), colors.yellow)
+            gui.text(math.max(1, width - #version + 1), 1, version, colors.yellow)
+            local state, detail, colour = readiness()
+            state, detail = tv(state), tv(detail)
+            state, detail = tv(state), tv(detail)
+            gui.text(1, 2, " " .. state .. " ", colors.black, colour)
+            local stateWidth = gui.length(state)
+            gui.text(stateWidth + 4, 2, detail, colour, colors.black,
+                math.max(0, width - stateWidth - 3))
+            buttons = {}
+            local x = 1
+            buttons.overview = gui.button(x, 4, tr("nav.home"), colors.white,
+                page == "overview" and colors.gray or colors.black)
+            x = buttons.overview.x2 + 2
+            buttons.reactors = gui.button(x, 4, tr("nav.reactors"), colors.red,
+                page == "reactors" and colors.gray or colors.black)
+            x = buttons.reactors.x2 + 2
+            buttons.turbines = gui.button(x, 4, tr("nav.turbines"), colors.cyan,
+                page == "turbines" and colors.gray or colors.black)
+            x = buttons.turbines.x2 + 2
+            buttons.storage = gui.button(x, 4, tr("nav.power"), colors.yellow,
+                page == "storage" and colors.gray or colors.black)
+            buttons.advanced = gui.button(1, select(2, term.getSize()), tr("nav.advanced"),
+                colors.white, colors.gray)
+            if currentAlarm and currentAlarm.facilityNodeId then
+                buttons.scram = gui.button(12, select(2, term.getSize()), tr("alarm.scram", nil, "SCRAM"),
+                    colors.white, colors.red)
+            end
+        end
+
+        local function overview()
+            header(tr("dashboard.plant_overview", nil, "PLANT OVERVIEW"))
+            local width = select(1, term.getSize())
+            gui.text(1, 6, tr("dashboard.system_readiness"), colors.lightGray)
+            local state, detail, colour = readiness()
+            state, detail = tv(state), tv(detail)
+            gui.text(1, 7, state, colour)
+            gui.text(1, 8, detail, colors.white, colors.black, width)
+            gui.text(1, 10, tr("dashboard.device_counts", {
+                reactors = #displayedReactors(), turbines = #turbines,
+                storage = #storages,
+            }, "REACTORS  {reactors}   TURBINES  {turbines}   STORAGE  {storage}"), colors.cyan)
+            local reserve = minimumPowerReserve()
+            gui.text(1, 12, tr("dashboard.power_reserve"), colors.lightGray)
+            gui.progress(1, 13, math.max(10, width - 8), reserve or 0,
+                reserve and reserve > 20 and colors.lime or colors.orange, colors.gray)
+            gui.text(math.max(1, width - 6), 13,
+                reserve and ("%5.1f%%"):format(reserve) or "  N/A", colors.white)
+            gui.text(1, 15, tr("dashboard.graphical_only"), colors.gray)
+            gui.text(1, 16, tr("dashboard.manual_advanced"), colors.gray)
+            local height = select(2, term.getSize())
+            if authority.needsSelection(authorityState) then
+                local row = math.max(17, height - 2)
+                buttons.keepControl = gui.button(1, row, "KEEP CONTROL", colors.black, colors.lime)
+                buttons.monitorOnly = gui.button(buttons.keepControl.x2 + 2, row,
+                    "MONITOR ONLY", colors.black, colors.cyan)
+            elseif authorityState.mode == "monitor" and
+                   not authority.controllingPeer(authorityState) then
+                local row = math.max(17, height - 2)
+                buttons.keepControl = gui.button(1, row, "TAKE CONTROL", colors.black, colors.orange)
+            end
+        end
+
+        local function reactorPage()
+            header(tr("nav.reactors"))
+            local width = select(1, term.getSize())
+            local reactorList = displayedReactors()
+            if #reactorList == 0 then
+                gui.text(1, 7, "NO REACTORS FOUND", colors.orange)
+                return
+            end
+            selected.reactors = math.max(1, math.min(selected.reactors, #reactorList))
+            local reactor = reactorList[selected.reactors]
+            if reactor.facility then
+                local function ratio(value, maximum)
+                    value, maximum = tonumber(value), tonumber(maximum)
+                    if not value or not maximum or maximum <= 0 then return nil end
+                    return math.max(0, math.min(100, value / maximum * 100))
+                end
+                local field = ratio(reactor.fieldStrength, reactor.maxFieldStrength)
+                local saturation = ratio(reactor.energySaturation, reactor.maxEnergySaturation)
+                local fuel = ratio(reactor.fuelConversion, reactor.maxFuelConversion)
+                gui.text(1, 6, ("%d/%d  %s"):format(selected.reactors, #reactorList,
+                    deviceName(reactor.name)), colors.cyan, colors.black, width)
+                gui.text(1, 7, "TYPE DRACONIC / REMOTE GUARDIAN", colors.magenta)
+                gui.text(1, 8, tr("common.link") .. " " .. tv(reactor.online and "ONLINE" or "STALE"),
+                    reactor.online and colors.lime or colors.orange)
+                gui.text(1, 9, tr("common.state") .. " " .. tv(reactor.state or "UNKNOWN"), colors.white)
+                gui.text(1, 10, tr("common.generation") .. " " .. powerFormat.power(reactor.generationRate,
+                    config.power, true), colors.cyan)
+                gui.text(1, 11, reactor.temperature and
+                    ("CORE %.2f C"):format(reactor.temperature) or "CORE N/A", colors.orange)
+                gui.text(1, 12, tr("common.field_strength") .. " " .. (field and ("%.1f%%"):format(field) or "N/A"), colors.white)
+                gui.text(1, 13, tr("common.saturation") .. " " .. (saturation and ("%.1f%%"):format(saturation) or "N/A"), colors.white)
+                gui.text(1, 14, tr("common.fuel_conversion") .. " " .. (fuel and ("%.1f%%"):format(fuel) or "N/A"), colors.white)
+                gui.text(1, 15, tr("common.field_gate") .. " " .. powerFormat.power(reactor.fieldGate,
+                    config.power, true), colors.lime)
+                gui.text(1, 16, tr("common.export_gate") .. " " .. powerFormat.power(reactor.exportGate,
+                    config.power, true), colors.lime)
+                gui.text(1, 17, tr("common.guardian") .. " " .. tv(reactor.mode or "UNKNOWN") .. " / " ..
+                    tv(reactor.request or "UNKNOWN"), colors.orange)
+                gui.text(1, 19, "[<] " .. tr("common.previous") .. "     " .. tr("common.next") .. " [>]", colors.cyan)
+                return
+            end
+            local output = reactor.mode == "steam" and reactor.steamProduction or reactor.energyProduction
+            local target = reactor.mode == "steam" and
+                tonumber(reactor.governor and reactor.governor.targetSteam) or
+                tonumber(reactor.governor and reactor.governor.targetPower)
+            local profile = reactor.mode == "steam" and
+                ((config.control.reactorProfiles or {})[reactor.name] or
+                    (reactor.governor and reactor.governor.learnedProfile)) or
+                ((config.control.powerReactorProfiles or {})[reactor.name])
+            local maximum = profile and (reactor.mode == "steam" and
+                tonumber(profile.learnedMaximumSteam) or tonumber(profile.maximumPower)) or nil
+            local scale = maximum and maximum > 0 and maximum or
+                math.max(1, tonumber(target) or 0, tonumber(output) or 0)
+            local outputPercent = maximum and maximum > 0 and
+                math.min(100, (tonumber(output) or 0) / scale * 100) or
+                tonumber(reactor.energyPercent) or 0
+            local barWidth = math.max(10, width - 10)
+            gui.text(1, 6, ("%d/%d  %s"):format(selected.reactors, #reactorList,
+                deviceName(reactor.name)), colors.cyan, colors.black, width)
+            gui.text(1, 7, ("%s %-8s  %s"):format(tr("common.type"), tv(reactor.mode or "unknown"),
+                tv(reactor.active == true and "ACTIVE" or "OFFLINE")),
+                reactor.active == true and colors.lime or colors.orange)
+            local unit = reactor.mode == "steam" and "mB/t" or "FE/t"
+            gui.text(1, 8,
+            maximum and ("%s %.0f / %.0f %s"):format(tr("common.output"), output or 0, maximum, unit) or
+                ("%s %.0f / %s"):format(tr("common.output"), output or 0, tv("LEARNING")),
+                colors.lightGray, colors.black, width)
+            if target then
+                gui.text(1, 9, ("%s %.0f %s"):format(tr("common.demand"), target, unit), colors.yellow)
+            end
+            gui.progress(1, 10, barWidth, outputPercent,
+                reactor.active == true and colors.lime or colors.orange, colors.gray)
+            if target and maximum and maximum > 0 then
+                local marker = math.floor(math.max(0, math.min(100,
+                    target / maximum * 100)) / 100 * (barWidth - 1))
+                gui.text(1 + marker, 10, "|", colors.yellow)
+            elseif reactor.mode ~= "steam" then
+                gui.text(math.max(1, width - 8), 10,
+                    output and ("%.0f"):format(output) or "N/A", colors.white)
+            end
+            gui.text(1, 12, tr("common.fuel"), colors.lightGray)
+            gui.progress(1, 13, math.max(10, width - 10), reactor.fuelPercent or 0,
+                (reactor.fuelPercent or 0) < 20 and colors.orange or colors.lime, colors.gray)
+            gui.text(math.max(1, width - 8), 13,
+                reactor.fuelPercent and ("%6.1f%%"):format(reactor.fuelPercent) or "   N/A", colors.white)
+            local buffer = reactor.mode == "steam" and reactor.hotFluidPercent or reactor.energyPercent
+            gui.text(1, 15, ("%s %s mB"):format(tr("dashboard.cyanite", nil, "CYANITE"),
+                reactor.waste and ("%.0f"):format(reactor.waste) or "N/A"), colors.cyan)
+            gui.text(math.max(24, width - 16), 15, ("%s %s"):format(tr("common.buffer"),
+                buffer and ("%.1f%%"):format(buffer) or "N/A"), colors.cyan)
+            gui.text(1, 17, "[<] " .. tr("common.previous") .. "     " .. tr("common.next") .. " [>]", colors.cyan)
+        end
+
+        local function turbinePage()
+            header(tr("nav.turbines"))
+            local width = select(1, term.getSize())
+            if #turbines == 0 then
+                gui.text(1, 7, "NO TURBINES FOUND", colors.orange)
+                return
+            end
+            selected.turbines = math.max(1, math.min(selected.turbines, #turbines))
+            local turbine = turbines[selected.turbines]
+            local rpm = tonumber(turbine.rotorSpeed) or 0
+            gui.text(1, 6, ("%d/%d  %s"):format(selected.turbines, #turbines,
+                deviceName(turbine.name)), colors.cyan, colors.black, width)
+            gui.text(1, 7, tv(turbine.active == true and "ACTIVE" or "OFFLINE"),
+                turbine.active == true and colors.lime or colors.orange)
+            gui.text(1, 9, ("%s %.1f RPM"):format(tr("common.rotor_speed"), rpm), rpm >= 1900 and colors.red or colors.white)
+            local gaugeWidth = math.max(20, width - 1)
+            gui.rpmGauge(1, 10, gaugeWidth, rpm)
+            local lowLabel = "[900 RPM]"
+            local highLabel = "[1800 RPM]"
+            local lowX = math.max(1, math.floor(900 / 2100 * (gaugeWidth - 1)) -
+                math.floor(#lowLabel / 2) + 1)
+            local highX = math.min(width - #highLabel + 1,
+                math.floor(1800 / 2100 * (gaugeWidth - 1)) -
+                math.floor(#highLabel / 2) + 1)
+            gui.text(lowX, 11, lowLabel, colors.lime)
+            gui.text(highX, 11, highLabel, colors.lime)
+            local plan = turbine.governor or {}
+            gui.text(1, 13, tr("common.state") .. " " .. tv(plan.state or "WAITING"), colors.white)
+            gui.text(1, 14, tr("common.output") .. " " .. powerFormat.power(turbine.energyProduction,
+                config.power, true), colors.cyan)
+            gui.text(1, 16, "[<] " .. tr("common.previous") .. "     " .. tr("common.next") .. " [>]", colors.cyan)
+        end
+
+        local function storagePage()
+            header(tr("dashboard.power_storage"))
+            local width = select(1, term.getSize())
+            if #storages == 0 then
+                gui.text(1, 7, "NO SUPPORTED STORAGE FOUND", colors.orange)
+                return
+            end
+            selected.storage = math.max(1, math.min(selected.storage, #storages))
+            local storage = storages[selected.storage]
+            gui.text(1, 6, ("%d/%d  %s"):format(selected.storage, #storages,
+                deviceName(storage.name)), colors.cyan, colors.black, width)
+            gui.text(1, 8, tr("common.capacity"), colors.lightGray)
+            gui.progress(1, 9, math.max(10, width - 10), storage.percent or 0,
+                (storage.percent or 0) < 20 and colors.orange or colors.lime, colors.gray)
+            gui.text(math.max(1, width - 8), 9,
+                storage.percent and ("%6.1f%%"):format(storage.percent) or "   N/A", colors.white)
+            gui.text(1, 11, tr("common.stored") .. "  " .. powerFormat.power(storage.stored,
+                config.power, false), colors.white)
+            gui.text(1, 12, tr("common.input") .. "    " .. powerFormat.power(storage.input,
+                config.power, true), colors.lime)
+            gui.text(1, 13, tr("common.output") .. "    " .. powerFormat.power(storage.output,
+                config.power, true), colors.orange)
+            gui.text(1, 14, tr("common.state") .. "   " .. tv(storage.state or "UNKNOWN"), colors.cyan)
+            gui.text(1, 16, "[<] " .. tr("common.previous") .. "     " .. tr("common.next") .. " [>]", colors.cyan)
+        end
+
+        local function draw()
+            if page == "reactors" then reactorPage()
+            elseif page == "turbines" then turbinePage()
+            elseif page == "storage" then storagePage()
+            else overview() end
+        end
+
+        while true do
+            if customRenderer then
+                display.useNative()
+                draw()
+                scramButtons=scramOverlay()
+                display.useMonitors()
+                local ok, rendered = pcall(customRenderer.render, snapshotFor("all"), customState, {
+                    gui = gui, powerFormat = powerFormat, allowEmergency = true, i18n = language,
+                    accessibility = accessibility, accessibilityConfig = config,
+                })
+                if ok then customButtons = rendered or {} else customRenderer = nil end
+                monitorScramButtons=scramOverlay()
+                display.useNative()
+            else
+                display.useMirrored()
+                draw()
+                scramButtons=scramOverlay()
+                monitorScramButtons=scramButtons
+                display.useNative()
+            end
+            local event, value, message, protocol = os.pullEventRaw()
+            if event=="terminate" and scramState.phase=="normal" then error("Terminated",0) end
+            local touchX, touchY = ui.eventPoint(event, value, message, protocol)
+            local committed=scramTick()
+            if committed then
+                pcall(rescan)
+                pollReactors()
+                broadcastSnapshots()
+            end
+            if event=="timer" and value==scramTimer then
+                scramTimer=nil
+                if scramState.phase~="normal" then scramTimer=os.startTimer(1) end
+                broadcastSnapshots()
+            end
+            local scramHandled=(committed and (event=="key" or event=="mouse_click" or event=="monitor_touch")) or scramInput(event,value,touchX,touchY)
+            if not scramHandled and (event == "monitor_touch" or event == "key") and customRenderer then
+                local handled, action = pcall(customRenderer.handle, customState, customButtons,
+                    event, value, message, protocol, { eventPoint = ui.eventPoint, hit = gui.hit })
+                if not handled then customRenderer = nil
+                elseif action == "advanced" and scramState.phase=="normal" then display.useMirrored(); return "advanced" end
+                if action == "refresh_facilities" then
+                    customState.facilityRefreshRemoved = refreshFacilities()
+                end
+                if action == "scram" and currentAlarm and currentAlarm.facilityNodeId then
+                    scramFacility(currentAlarm.facilityNodeId)
+                end
+                if event == "monitor_touch" then touchX, touchY = nil, nil end
+            end
+            if scramHandled then
+                -- The SCRAM toolbar consumed this input; never pass it to the old GUI.
+            elseif event == "key" and value == keys.q then display.useMirrored(); return "quit"
+            elseif event == "key" and value == keys.v then page = "reactors"
+            elseif event == "key" and value == keys.g then page = "turbines"
+            elseif event == "key" and value == keys.e then page = "storage"
+            elseif event == "key" and value == keys.a then display.useMirrored(); return "advanced"
+            elseif gui.hit(buttons.overview, touchX, touchY) then page = "overview"
+            elseif gui.hit(buttons.reactors, touchX, touchY) then page = "reactors"
+            elseif gui.hit(buttons.turbines, touchX, touchY) then page = "turbines"
+            elseif gui.hit(buttons.storage, touchX, touchY) then page = "storage"
+            elseif gui.hit(buttons.advanced, touchX, touchY) and scramState.phase=="normal" then display.useMirrored(); return "advanced"
+            elseif gui.hit(buttons.scram, touchX, touchY) and
+                   currentAlarm and currentAlarm.facilityNodeId then
+                scramFacility(currentAlarm.facilityNodeId)
+            elseif gui.hit(buttons.keepControl, touchX, touchY) then
+                selectAuthority("control")
+            elseif gui.hit(buttons.monitorOnly, touchX, touchY) then
+                selectAuthority("monitor")
+            elseif event == "key" and value == keys.left then
+                local reactorList = displayedReactors()
+                if page == "reactors" and #reactorList > 0 then
+                    selected.reactors = ((selected.reactors - 2) % #reactorList) + 1
+                elseif page == "turbines" and #turbines > 0 then
+                    selected.turbines = ((selected.turbines - 2) % #turbines) + 1
+                elseif page == "storage" and #storages > 0 then
+                    selected.storage = ((selected.storage - 2) % #storages) + 1
+                end
+            elseif event == "key" and value == keys.right then
+                local reactorList = displayedReactors()
+                if page == "reactors" and #reactorList > 0 then
+                    selected.reactors = (selected.reactors % #reactorList) + 1
+                elseif page == "turbines" and #turbines > 0 then
+                    selected.turbines = (selected.turbines % #turbines) + 1
+                elseif page == "storage" and #storages > 0 then
+                    selected.storage = (selected.storage % #storages) + 1
+                end
+            elseif event == "mouse_click" or event == "monitor_touch" then
+                local reactorList = displayedReactors()
+                if (touchY == 17 or touchY == 19) and page == "reactors" and #reactorList > 0 then
+                    selected.reactors = touchX < 15 and ((selected.reactors - 2) % #reactorList) + 1 or
+                        (selected.reactors % #reactorList) + 1
+                elseif touchY == 16 and page == "turbines" and #turbines > 0 then
+                    selected.turbines = touchX < 15 and ((selected.turbines - 2) % #turbines) + 1 or
+                        (selected.turbines % #turbines) + 1
+                elseif touchY == 16 and page == "storage" and #storages > 0 then
+                    selected.storage = touchX < 15 and ((selected.storage - 2) % #storages) + 1 or
+                        (selected.storage % #storages) + 1
+                end
+            elseif event == "rednet_message" then
+                handleNetwork(value, message, protocol)
+            elseif event == "peripheral" or event == "peripheral_detach" then
+                if not masterScram.blocked(scramState) and (maintenance or config.discovery.defaultMode == "manual") then registryStale = true else rescan() end
+                reloadCustomRenderer()
+            elseif event == "term_resize" or event == "monitor_resize" then
+                reloadCustomRenderer()
+            elseif event == "timer" then
+                if maintenance and value == maintenanceTimer then
+                    stopMaintenance()
+                elseif maintenance and value == countdownTimer then
+                    countdownTimer = os.startTimer(1)
+                elseif value == reactorTimer then
+                    pollReactors()
+                    broadcastSnapshots()
+                    reactorTimer = os.startTimer(1)
+                end
+            end
+        end
+    end
+
+    local function openFacility(route)
+        while route and route ~= "dashboard" do
+            if route == "reactors" then
+                route = reactorView()
+            elseif route == "turbines" then
+                route = turbineView()
+            elseif route == "storage" then
+                route = storageView()
+            else
+                return
+            end
+        end
+    end
+
     local function openAlarmLocation()
         if not currentAlarm then return end
         local name = tostring(currentAlarm.key or ""):match("^(.-):")
         for _, reactor in ipairs(reactors) do
-            if reactor.name == name then reactorView(); return end
+            if reactor.name == name then openFacility("reactors"); return end
         end
         for _, turbine in ipairs(turbines) do
-            if turbine.name == name then turbineView(); return end
+            if turbine.name == name then openFacility("turbines"); return end
         end
         for _, storage in ipairs(storages) do
-            if storage.name == name then storageView(); return end
+            if storage.name == name then openFacility("storage"); return end
         end
         controlView()
     end
@@ -1852,13 +3516,15 @@ function mainframe.run(config)
     rescan(true)
     pollReactors()
     reactorTimer = os.startTimer(1)
-    render()
-    while true do
+
+    local function advancedDashboard()
+        render()
+        while true do
         local event, value, x, y = os.pullEvent()
         if event == "key" and value == keys.q then
-            ui.prepare()
-            display.stop()
-            return
+            return "quit"
+        elseif event == "key" and value == keys.b then
+            return "graphical"
         elseif event == "key" and value == keys.r then
             rescan(true)
             render()
@@ -1866,13 +3532,13 @@ function mainframe.run(config)
             settings()
             render()
         elseif event == "key" and value == keys.v then
-            reactorView()
+            openFacility("reactors")
             render()
         elseif event == "key" and value == keys.g then
-            turbineView()
+            openFacility("turbines")
             render()
         elseif event == "key" and value == keys.e then
-            storageView()
+            openFacility("storage")
             render()
         elseif event == "key" and value == keys.c then
             controlView()
@@ -1884,13 +3550,17 @@ function mainframe.run(config)
             local touchX, touchY = x, y
             if alarmButton and ui.hit(alarmButton, touchX, touchY) then
                 openAlarmLocation()
+            elseif scramButton and ui.hit(scramButton, touchX, touchY) and
+                   currentAlarm and currentAlarm.facilityNodeId then
+                scramFacility(currentAlarm.facilityNodeId)
             elseif silenceButton and ui.hit(silenceButton, touchX, touchY) then
                 silenceCurrentAlarm()
-            elseif ui.hit(dashboardButtons.reactors, touchX, touchY) then reactorView()
-            elseif ui.hit(dashboardButtons.turbines, touchX, touchY) then turbineView()
-            elseif ui.hit(dashboardButtons.storage, touchX, touchY) then storageView()
+            elseif ui.hit(dashboardButtons.reactors, touchX, touchY) then openFacility("reactors")
+            elseif ui.hit(dashboardButtons.turbines, touchX, touchY) then openFacility("turbines")
+            elseif ui.hit(dashboardButtons.storage, touchX, touchY) then openFacility("storage")
             elseif ui.hit(dashboardButtons.control, touchX, touchY) then controlView()
             elseif ui.hit(dashboardButtons.settings, touchX, touchY) then settings()
+            elseif ui.hit(dashboardButtons.graphical, touchX, touchY) then return "graphical"
             end
             render()
         elseif event == "rednet_message" then
@@ -1918,6 +3588,22 @@ function mainframe.run(config)
             end
         elseif event == "term_resize" then
             render()
+        end
+        end
+    end
+
+    while true do
+        local result = graphicalView()
+        if result == "quit" then
+            ui.prepare()
+            display.stop()
+            return
+        end
+        result = advancedDashboard()
+        if result == "quit" then
+            ui.prepare()
+            display.stop()
+            return
         end
     end
 end

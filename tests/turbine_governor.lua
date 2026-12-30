@@ -63,16 +63,11 @@ do
     local memory = governor.new()
     local unit = turbine("offline_start", 0, 2000, { active = false })
     local plan = governor.evaluate(memory, unit, control, { now = 1 })
-    equal(plan.state, "OFFLINE", "inactive turbine remains off without a request")
-    equal(plan.activeChange, false, "ordinary discovery never starts a turbine")
-
-    governor.resetCalibration(memory, control, unit.name)
-    plan = governor.evaluate(memory, unit, control, { now = 2 })
-    equal(plan.state, "STARTING", "calibration request starts an offline turbine")
+    equal(plan.state, "STARTING", "automatic discovery starts an offline turbine")
     equal(plan.recommendedActive, true, "offline calibration requests activation")
     unit.governor = plan
     local started
-    governor.apply(memory, unit, control, { now = 2 }, {
+    governor.apply(memory, unit, control, { now = 1 }, {
         setActive = function(_, requested)
             started = requested
             return true, requested
@@ -82,7 +77,7 @@ do
     equal(plan.actuatorState, "APPLIED", "verified start is reported as applied")
 
     unit.active = true
-    plan = governor.evaluate(memory, unit, control, { now = 3 })
+    plan = governor.evaluate(memory, unit, control, { now = 2 })
     assert(plan.state ~= "OFFLINE" and plan.state ~= "STARTING",
         "active turbine proceeds into calibration")
 end
@@ -533,6 +528,110 @@ do
         })
     equal(writes, 0, "maintenance write count")
     equal(result.actuatorState, "PAUSED", "maintenance actuator state")
+end
+
+do
+    local memory = governor.new()
+    setProfile("coasting", 1800, 1800, 1500)
+    local plan = governor.evaluate(memory, turbine("coasting", 1750, 900), control,
+        { now = 1, dispatchMode = "COASTING" })
+    equal(plan.state, "COASTING", "undispatched turbine coasts")
+    equal(plan.recommendedFlow, 0, "coasting closes steam")
+    equal(plan.recommendedInductor, false, "coasting disengages the inductor")
+end
+
+do
+    local memory = governor.new()
+    setProfile("warm", 1800, 1800, 1500)
+    control.turbineProfiles.warm.assistedIdle = true
+    local hold = governor.evaluate(memory, turbine("warm", 1500, 0,
+        { inductorEngaged = false }), control,
+        { now = 1, dispatchMode = "ASSISTED IDLE" })
+    equal(hold.state, "ASSISTED IDLE", "warm reserve coasts above its idle floor")
+    local boost = governor.evaluate(memory, turbine("warm", 1200, 0,
+        { inductorEngaged = false }), control,
+        { now = 2, dispatchMode = "ASSISTED IDLE" })
+    equal(boost.state, "IDLE BOOST", "warm reserve receives a steam pulse below its floor")
+    assert(boost.recommendedFlow > 0, "idle boost opens a limited steam pulse")
+end
+
+do
+    local memory = governor.new()
+    setProfile("spool", 1800, 1800, 1500)
+    local plan = governor.evaluate(memory, turbine("spool", 1000, 0,
+        { inductorEngaged = false }), control,
+        { now = 1, dispatchMode = "GENERATING" })
+    equal(plan.state, "SPOOLING", "dispatched cold turbine spools unloaded")
+    equal(plan.recommendedInductor, false, "spooling preserves an unloaded rotor")
+    equal(plan.recommendedFlow, 1500, "spooling restores learned steam flow")
+end
+
+-- New plant calibration is coordinated: reactors finish first, then only one
+-- unprofiled turbine may consume calibration steam at a time.
+do
+    local memory = governor.new()
+    control.turbineProfiles.queue_a = nil
+    control.turbineProfiles.queue_b = nil
+    local first = turbine("queue_a", 0, 0)
+    local second = turbine("queue_b", 900, 2000)
+    governor.evaluateAll(memory, { first, second }, control, {
+        now = 1,
+        calibrationBlocked = true,
+        calibrationBlockReason = "Waiting for sequential reactor commissioning",
+    })
+    equal(first.governor.state, "QUEUED / ISOLATED", "reactor commissioning isolates first turbine")
+    equal(second.governor.state, "QUEUED / ISOLATED", "reactor commissioning isolates second turbine")
+    equal(first.governor.recommendedActive, false, "queued turbine is deactivated")
+    equal(first.governor.recommendedFlow, 0, "queued turbine steam is closed")
+    equal(first.governor.recommendedInductor, false, "queued turbine load is released")
+
+    governor.evaluateAll(memory, { first, second }, control, {
+        now = 1.5,
+        calibrationBlocked = true,
+        calibrationDrainNeeded = true,
+        calibrationDrainBufferPercent = 100,
+        calibrationBlockReason = "Waiting for sequential reactor commissioning",
+    })
+    equal(first.governor.state, "CALIBRATION STEAM SINK", "one turbine consumes steam throughout reactor calibration")
+    equal(first.governor.recommendedActive, true, "buffer drain turbine remains active")
+    equal(first.governor.recommendedFlow, 2000, "calibration sink uses the turbine's full bounded intake")
+    equal(first.governor.recommendedInductor, true, "buffer drain turbine remains loaded")
+    equal(second.governor.state, "QUEUED / ISOLATED", "all other turbines remain isolated")
+    for sample=2,10 do
+        governor.evaluateAll(memory, { first, second }, control, {
+            now = sample,
+            calibrationBlocked = true,
+            calibrationDrainNeeded = true,
+            calibrationDrainBufferPercent = 100,
+            calibrationBlockReason = "Waiting for sequential reactor commissioning",
+        })
+    end
+    equal(second.governor.state, "CALIBRATION STEAM SINK",
+        "a sink with no measured flow rotates to another turbine")
+    equal(first.governor.state, "QUEUED / ISOLATED",
+        "the unsuccessful sink is isolated after rotation")
+
+    governor.evaluateAll(memory, { first, second }, control, { now = 11 })
+    assert(first.governor.state ~= "QUEUED / ISOLATED", "first turbine begins sequential calibration")
+    equal(second.governor.state, "QUEUED / ISOLATED", "second turbine waits isolated for first turbine")
+    local writes = {}
+    governor.apply(memory, second, control, { now = 2 }, {
+        setInductor = function(_, enabled)
+            writes[#writes + 1] = "inductor:" .. tostring(enabled)
+            return true, enabled
+        end,
+        setFlowLimit = function(_, flow)
+            writes[#writes + 1] = "flow:" .. tostring(flow)
+            return true, flow
+        end,
+        setActive = function(_, active)
+            writes[#writes + 1] = "active:" .. tostring(active)
+            return true, active
+        end,
+    })
+    equal(table.concat(writes, ","),
+        "inductor:false,flow:0,active:false",
+        "queued turbine releases load and steam before deactivation")
 end
 
 print("turbine governor tests passed")

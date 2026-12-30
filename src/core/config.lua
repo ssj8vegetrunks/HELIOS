@@ -9,8 +9,15 @@ function config.load()
     if type(loaded) ~= "table" then
         error("HELIOS configuration is invalid.", 0)
     end
-    if loaded.role ~= "mainframe" and loaded.role ~= "terminal" then
+    if loaded.role ~= "mainframe" and loaded.role ~= "terminal" and
+       loaded.role ~= "guardian" and loaded.role ~= "profiler" then
         error("HELIOS configuration contains an invalid role.", 0)
+    end
+    -- Preserve the explicitly installed channel for optional package downloads.
+    -- Older installations without a channel retain the public-alpha fallback.
+    if loaded.releaseBranch ~= "main" and loaded.releaseBranch ~= "testing/public-alpha" and
+       loaded.releaseBranch ~= "testing/legacy-compatibility" then
+        loaded.releaseBranch = "testing/public-alpha"
     end
     loaded.discovery = loaded.discovery or {}
     if loaded.discovery.defaultMode ~= "manual" then
@@ -30,12 +37,25 @@ function config.load()
     loaded.ui = loaded.ui or {}
     loaded.ui.showPeripheralNames = loaded.ui.showPeripheralNames == true
     loaded.ui.monitorTextScale = tonumber(loaded.ui.monitorTextScale) or 0.5
+    loaded.ui.renderer = type(loaded.ui.renderer) == "string" and loaded.ui.renderer or "default"
+    local accessibilityProfiles = { standard=true, deuteranopia=true, protanopia=true,
+        tritanopia=true, high_contrast=true }
+    loaded.ui.accessibilityProfile = accessibilityProfiles[loaded.ui.accessibilityProfile] and
+        loaded.ui.accessibilityProfile or "standard"
+    if loaded.ui.statusSymbols == nil then loaded.ui.statusSymbols = true end
+    loaded.ui.statusSymbols = loaded.ui.statusSymbols ~= false
+    loaded.ui.language = type(loaded.ui.language) == "string" and
+        loaded.ui.language:match("^[a-z][a-z]_[a-z][a-z]$") and loaded.ui.language or "en_us"
     loaded.control = loaded.control or {}
     -- Manual authority is deliberately never restored after a reboot.
     loaded.control.mode = "automatic"
     loaded.control.manualSafetyReserve = math.max(0.5, math.min(25,
         tonumber(loaded.control.manualSafetyReserve) or 2))
     loaded.control.actuatorsEnabled = loaded.role == "mainframe"
+    if loaded.control.mainframeAuthority ~= "control" and
+       loaded.control.mainframeAuthority ~= "monitor" then
+        loaded.control.mainframeAuthority = "auto"
+    end
     loaded.control.targetRpm = tonumber(loaded.control.targetRpm) or 1800
     loaded.control.rpmDeadband = math.max(1, tonumber(loaded.control.rpmDeadband) or 25)
     loaded.control.overspeedRpm = math.max(loaded.control.targetRpm + loaded.control.rpmDeadband,
@@ -44,6 +64,10 @@ function config.load()
         math.floor(tonumber(loaded.control.overspeedSamples) or 3))
     loaded.control.storageLow = tonumber(loaded.control.storageLow) or 25
     loaded.control.storageHigh = tonumber(loaded.control.storageHigh) or 85
+    loaded.control.assistedIdleRpmRatio = math.max(0.25, math.min(0.95,
+        tonumber(loaded.control.assistedIdleRpmRatio) or 0.75))
+    loaded.control.assistedIdleFlow = math.max(1,
+        tonumber(loaded.control.assistedIdleFlow) or 250)
     loaded.control.maxRodStep = math.max(1, math.min(10,
         tonumber(loaded.control.maxRodStep) or 5))
     loaded.control.reactorAdjustmentInterval = math.max(2,
@@ -87,6 +111,11 @@ function config.load()
         loaded.control.reactorMinimumResponseTime + 5,
         tonumber(loaded.control.reactorSettleTimeout) or 90)
     loaded.control.reactorProfiles = loaded.control.reactorProfiles or {}
+    loaded.control.powerReactorProfiles = loaded.control.powerReactorProfiles or {}
+    loaded.control.powerReactorCalibrationSamples = math.max(3,
+        math.floor(tonumber(loaded.control.powerReactorCalibrationSamples) or 10))
+    loaded.control.reactorCommissioningSteamTarget = math.max(1,
+        tonumber(loaded.control.reactorCommissioningSteamTarget) or 1000)
     loaded.control.reactorCooldownWindow = math.max(5,
         tonumber(loaded.control.reactorCooldownWindow) or 10)
     loaded.control.reactorCooldownStallTimeout = math.max(60,
@@ -143,6 +172,17 @@ function config.load()
     loaded.power.ratios.J = tonumber(loaded.power.ratios.J) or 2.5
     loaded.power.ratios.EU = tonumber(loaded.power.ratios.EU) or 0.25
     loaded.deviceAliases = loaded.deviceAliases or {}
+    loaded.network = loaded.network or {}
+    loaded.network.siteId = type(loaded.network.siteId) == "string" and
+        loaded.network.siteId ~= "" and loaded.network.siteId or "default"
+    loaded.network.securityEnabled = loaded.network.securityEnabled == true
+    loaded.network.securityKey = type(loaded.network.securityKey) == "string" and
+        loaded.network.securityKey or ""
+    if #loaded.network.securityKey < 8 then loaded.network.securityEnabled = false end
+    loaded.logging = loaded.logging or {}
+    loaded.logging.enabled = loaded.logging.enabled ~= false
+    loaded.logging.retentionDays = math.max(1, math.min(30,
+        math.floor(tonumber(loaded.logging.retentionDays) or 7)))
     return loaded
 end
 

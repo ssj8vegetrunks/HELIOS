@@ -201,6 +201,53 @@ do
 end
 
 do
+    -- The 90% prime margin is a starting estimate, not a ceiling. A fleet can
+    -- consume more than the sequential calibration demand advertises, so an
+    -- empty, non-filling reactor buffer must keep opening rods during priming.
+    local primeControl = {}
+    for key, value in pairs(control) do primeControl[key] = value end
+    primeControl.reactorProfiles = {
+        reactor_0 = { exposure = 0.5, steam = 3800, targetSteam = 3800 },
+    }
+    local memory = governor.new()
+    local source = reactor(3800, 0.5, { hotFluidPercent = 0 })
+    local plan
+    for now = 1, 12 do
+        plan = governor.evaluate(memory, source, primeControl, {
+            now = now,
+            steamPrimeRequested = true,
+        }, 2000, 1)
+    end
+    equal(plan.targetSteam, 3800, "prime estimate remains visible")
+    equal(plan.state, "BUFFER RECOVERY",
+        "empty source buffer overrides the fixed prime estimate")
+    equal(plan.action, "INCREASE EXPOSURE",
+        "priming steadily raises reactor output until its buffer fills")
+    assert(plan.recommendedRodExposure > 0.5,
+        "prime buffer recovery must open additional rod exposure")
+end
+
+do
+    local first = turbine(500, {
+        name = "turbine_0",
+        flowRateLimit = 2000,
+        dispatchRequested = false,
+        requestedSteam = 0,
+    })
+    local second = turbine(500, {
+        name = "turbine_1",
+        flowRateLimit = 2000,
+        dispatchRequested = false,
+        requestedSteam = 0,
+    })
+    local demand, active = governor.steamDemand({ first, second }, control)
+    equal(demand, 2000,
+        "sequential turbine calibration overrides zero plant dispatch demand")
+    equal(active, 1,
+        "only the first uncalibrated turbine requests calibration steam")
+end
+
+do
     -- Alpha.22 could only use buffer feedback after a reactor profile had
     -- already been saved. A naturally pulsing first calibration therefore sat
     -- at RESPONDING forever with 10/10 averages and 0/8 stable samples.
@@ -248,6 +295,23 @@ do
     equal(applied, 0.83,
         "first-run buffer recovery reaches the reactor actuator")
 
+    -- A large external pipe buffer delays the reactor-buffer response. The
+    -- recovered exposure must survive high production readings during that
+    -- delay instead of being immediately cut and producing a control loop.
+    local delayed = reactor(13600, 0.83, {
+        casingTemperature = 144,
+        hotFluidPercent = 0,
+    })
+    for now = 60, 72 do
+        governor.evaluateAll(memory, { delayed }, { first, second },
+            rangeControl, { now = now })
+        plan = delayed.governor
+    end
+    equal(plan.bufferExposureFloor, 0.83,
+        "first calibration preserves its recovery floor through pipe delay")
+    assert(plan.recommendedRodExposure >= 0.83,
+        "delayed high steam telemetry cannot undo buffer recovery")
+
     source = reactor(6000, 0.83, {
         casingTemperature = 144,
         hotFluidPercent = 0,
@@ -283,8 +347,8 @@ do
     local memory = governor.new()
     local power = reactor(0, 0, { mode = "power", steamProduction = nil })
     local plan = governor.evaluate(memory, power, control, {}, 2000, 1)
-    equal(plan.state, "MONITOR ONLY", "power reactor steam exclusion")
-    equal(plan.managed, false, "power reactor management flag")
+    equal(plan.state, "QUEUED", "uncalibrated power reactor enters commissioning")
+    equal(plan.managed, true, "power reactor management flag")
 
     local offline = reactor(0, 0, { active = false })
     plan = governor.evaluate(memory, offline, control, {}, 2000, 1)
@@ -338,8 +402,10 @@ do
             steamPrimeRequested = true,
         }, 2000, 1)
     end
-    equal(plan.state, "PRIMING STEAM",
-        "elevated output is held until both buffers report ready")
+    equal(plan.state, "BUFFER RECOVERY",
+        "a flat source buffer raises output beyond the initial prime estimate")
+    equal(plan.action, "INCREASE EXPOSURE",
+        "priming continues opening rods while the source buffer is not filling")
     equal(primeControl.reactorProfiles.prime_source.targetSteam, 2300,
         "temporary prime does not overwrite the learned reactor profile")
 
@@ -369,6 +435,22 @@ do
     equal(source.managed, true, "steam source detected beside power reactor")
     equal(source.ready, true, "power reactor does not block ready steam source")
     equal(source.bufferPercent, 40, "steam source exposes its hot-fluid buffer")
+    local drainBuffer = governor.commissioningBuffer({
+        {
+            hotFluidPercent = 100,
+            governor = {
+                recalibrating = true,
+                state = "COOLING",
+                reason = "Hot-fluid buffer is 100.0%; waiting below 15.0%",
+            },
+        },
+    })
+    equal(drainBuffer, 100,
+        "baseline buffer wait explicitly requests a turbine drain path")
+    equal(governor.commissioningBuffer({ {
+        hotFluidPercent = 100,
+        governor = { recalibrating=true, state="AVERAGING", reason="Collecting sample" },
+    } }), 100, "the steam sink remains assigned throughout commissioning")
 end
 
 do
@@ -388,6 +470,9 @@ do
     local stable = settle(memory, reactor(2050, 1.25), 2000, 0, 8)
     equal(stable.state, "LEARNED", "stable operating point")
     assert(control.reactorProfiles.reactor_0, "stable profile was not saved")
+    settle(memory, reactor(2050, 1.25), 2000, 20, control.reactorSteamAverageSamples)
+    assert((control.reactorProfiles.reactor_0.learnedMaximumSteam or 0) >= 2050,
+        "trusted calibration must persist learned maximum steam capability")
     assert(governor.consumeProfileChanges(memory), "profile change was not reported")
 end
 
@@ -551,6 +636,35 @@ do
     local plan = governor.evaluate(memory, changing, control, { now = 1 }, 2000, 1)
     equal(plan.state, "AVERAGING", "buffer-fill slump is not learned")
     equal(plan.action, "HOLD", "moving reactor receives no stacked command")
+end
+
+do
+    local hysteresisControl = {}
+    for key, value in pairs(control) do hysteresisControl[key] = value end
+    hysteresisControl.reactorProfiles = {
+        reactor_0 = {
+            exposure = 1.81,
+            steam = 11500,
+            targetSteam = 11500,
+            updatedAt = 1,
+        },
+    }
+    local requested = 11500 / (1 + hysteresisControl.reactorSteamReserveMargin)
+    local memory = governor.new()
+    local plan = settle(memory, reactor(11765, 1.81), requested, 0, 12)
+    equal(plan.state, "LEARNED",
+        "small learned-output error settles instead of reversing rod commands")
+    equal(plan.action, "HOLD",
+        "command hysteresis prevents an endless fine-adjustment loop")
+    equal(plan.recommendedRodExposure, 1.81,
+        "minor steam surplus retains the learned rod exposure")
+    assert(plan.steamCommandDeadband > plan.steamDeadband,
+        "physical command threshold is wider than telemetry deadband")
+
+    memory = governor.new()
+    plan = settle(memory, reactor(12000, 1.81), requested, 0, 12)
+    equal(plan.action, "REDUCE EXPOSURE",
+        "meaningful steam surplus still requests a correction")
 end
 
 do
@@ -775,9 +889,20 @@ do
     local memory = governor.new()
     local reactors = { reactor(1800, 1), reactor(1800, 1) }
     reactors[2].name = "reactor_1"
-    governor.evaluateAll(memory, reactors, { turbine(4000) }, control, {})
-    equal(reactors[1].governor.trusted, false, "ambiguous first reactor")
-    equal(reactors[2].governor.trusted, false, "ambiguous second reactor")
+    local fleetControl = {}
+    for key, value in pairs(control) do fleetControl[key] = value end
+    fleetControl.reactorProfiles = {
+        reactor_0 = { exposure = 1, steam = 1800, targetSteam = 1800,
+            learnedMaximumSteam = 2500 },
+        reactor_1 = { exposure = 1, steam = 1800, targetSteam = 1800,
+            learnedMaximumSteam = 5000 },
+    }
+    governor.evaluateAll(memory, reactors, { turbine(4000) }, fleetControl, {})
+    equal(reactors[1].governor.trusted, true, "first fleet reactor is managed")
+    equal(reactors[2].governor.trusted, true, "second fleet reactor is managed")
+    equal(reactors[1].governor.requestedSteam +
+        reactors[2].governor.requestedSteam, 4000,
+        "fleet dispatch distributes complete turbine demand")
 end
 
 do
@@ -850,6 +975,113 @@ do
     equal(saved, false, "power reactor calibration is rejected")
     equal(reason, "Only steam reactors can be calibrated",
         "power reactor calibration rejection explains why")
+end
+
+do
+    local fleetControl = {}
+    for key, value in pairs(control) do fleetControl[key] = value end
+    fleetControl.reactorProfiles = {}
+    fleetControl.powerReactorProfiles = {}
+    fleetControl.powerReactorCalibrationSamples = 3
+    local memory = governor.new()
+    local first = reactor(0, 0, {
+        name = "power_0", mode = "power", steamProduction = nil,
+        energyProduction = 1000,
+    })
+    local second = reactor(0, 0, {
+        name = "power_1", mode = "power", steamProduction = nil,
+        energyProduction = 2000,
+    })
+    governor.evaluateAll(memory, { first, second }, {}, fleetControl,
+        { now = 1, powerReserve = 50, powerDemand = 0 })
+    equal(first.governor.state, "CALIBRATING",
+        "first new power reactor starts sequential commissioning")
+    equal(second.governor.state, "QUEUED",
+        "second new power reactor waits in the commissioning queue")
+    local completed = false
+    for now = 2, 5 do
+        governor.evaluateAll(memory, { first, second }, {}, fleetControl,
+            { now = now, powerReserve = 50, powerDemand = 0 })
+        completed = completed or first.governor.state == "CALIBRATION COMPLETE"
+    end
+    equal(completed, true,
+        "power commissioning records a stable maximum")
+    equal(fleetControl.powerReactorProfiles.power_0.maximumPower, 1000,
+        "power profile saves observed generation capability")
+    equal(second.governor.state, "CALIBRATING",
+        "commissioning advances to the next queued reactor")
+    equal(second.governor.commissioningIndex, 2,
+        "commissioning progress reports the fleet index")
+    equal(memory.commissioningActive, true,
+        "reactor fleet exposes active commissioning to turbine scheduling")
+
+    local fullMemory = governor.new()
+    local fullControl = {}
+    for key, value in pairs(fleetControl) do fullControl[key] = value end
+    fullControl.powerReactorProfiles = {}
+    local full = reactor(0, 0, {
+        name = "power_full", mode = "power", steamProduction = nil,
+        energyProduction = 0, active = false,
+    })
+    governor.evaluateAll(fullMemory, { full }, {}, fullControl,
+        { now = 1, powerReserve = 100, powerDemand = 0 })
+    equal(full.governor.state, "WAITING FOR STORAGE CAPACITY",
+        "full storage safely pauses power-reactor commissioning")
+    equal(full.governor.recommendedActive, false,
+        "full storage does not start a commissioning reactor")
+
+    local dispatchMemory = governor.new()
+    local dispatchControl = {}
+    for key, value in pairs(fleetControl) do dispatchControl[key] = value end
+    dispatchControl.powerReactorProfiles = {
+        power_0 = { maximumPower = 1000 },
+        power_1 = { maximumPower = 1000 },
+    }
+    governor.evaluateAll(dispatchMemory, { first, second }, {}, dispatchControl,
+        { now = 0, powerReserve = 50, powerDemand = 0 })
+    equal(first.governor.recommendedActive, true,
+        "startup below the high threshold begins storage recharge")
+    equal(second.governor.recommendedActive, true,
+        "recharge service uses the calibrated power fleet")
+    governor.evaluateAll(dispatchMemory, { first, second }, {}, dispatchControl,
+        { now = 1, powerReserve = 20, powerDemand = 1500 })
+    equal(first.governor.recommendedActive, true,
+        "low reserve dispatches the first calibrated power reactor")
+    equal(second.governor.recommendedActive, true,
+        "demand beyond one reactor dispatches the second reactor")
+    governor.evaluateAll(dispatchMemory, { first, second }, {}, dispatchControl,
+        { now = 2, powerReserve = 100, powerDemand = 1500 })
+    equal(first.governor.recommendedActive, false,
+        "full storage returns power reactors to standby")
+    equal(second.governor.recommendedActive, false,
+        "full storage removes excess fleet generation")
+    governor.evaluateAll(dispatchMemory, { first, second }, {}, dispatchControl,
+        { now = 3, powerReserve = 50, powerDemand = 0 })
+    equal(first.governor.recommendedActive, false,
+        "recharge remains off inside the low/high hysteresis band")
+    governor.evaluateAll(dispatchMemory, { first, second }, {}, dispatchControl,
+        { now = 4, powerReserve = 20, powerDemand = 0 })
+    equal(first.governor.recommendedActive, true,
+        "falling below the low threshold restarts recharge service")
+end
+
+do
+    local fleetControl = {}
+    for key, value in pairs(control) do fleetControl[key] = value end
+    fleetControl.reactorProfiles = {}
+    fleetControl.powerReactorProfiles = {}
+    local memory = governor.new()
+    local first = reactor(0, 0, { name = "steam_0" })
+    local second = reactor(0, 0, { name = "steam_1" })
+    governor.evaluateAll(memory, { first, second }, {}, fleetControl,
+        { now = 1, powerReserve = 50, powerDemand = 0 })
+    equal(first.governor.state, "AVERAGING",
+        "steam commissioning begins without turbine demand")
+    equal(first.governor.requestedSteam,
+        fleetControl.reactorCommissioningSteamTarget or 1000,
+        "commissioning supplies an independent steam learning target")
+    equal(second.governor.state, "QUEUED",
+        "additional steam reactors wait for clean sequential measurements")
 end
 
 print("reactor governor tests passed")

@@ -1,5 +1,6 @@
 -- @section REACTOR PERIPHERAL ADAPTER
 local adapter = {}
+local calculations = dofile("/helios/core/calculations.lua")
 
 local function readAny(name, availableMethods, candidates)
     for _, method in ipairs(candidates) do
@@ -15,12 +16,6 @@ local function number(value)
     value = tonumber(value)
     if value ~= value then return nil end
     return value
-end
-
-local function percent(amount, maximum)
-    amount, maximum = number(amount), number(maximum)
-    if not amount or not maximum or maximum <= 0 then return nil end
-    return math.max(0, math.min(100, amount / maximum * 100))
 end
 
 local function availableMethods(name)
@@ -106,10 +101,10 @@ function adapter.read(device)
             (100 - reactor.controlRodLevel) / 100
     end
 
-    reactor.fuelPercent = percent(reactor.fuel, reactor.fuelMax)
-    reactor.energyPercent = percent(reactor.energy, reactor.energyMax)
-    reactor.coolantPercent = percent(reactor.coolant, reactor.coolantMax)
-    reactor.hotFluidPercent = percent(reactor.hotFluid, reactor.hotFluidMax)
+    reactor.fuelPercent = calculations.percent(reactor.fuel, reactor.fuelMax)
+    reactor.energyPercent = calculations.percent(reactor.energy, reactor.energyMax)
+    reactor.coolantPercent = calculations.percent(reactor.coolant, reactor.coolantMax)
+    reactor.hotFluidPercent = calculations.percent(reactor.hotFluid, reactor.hotFluidMax)
 
     if reactor.activelyCooled == true then
         reactor.mode = "steam"

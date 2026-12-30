@@ -2,6 +2,7 @@
 """Validate the official HELIOS Module Pack manifest and referenced files."""
 
 import json
+import re
 from pathlib import Path
 
 
@@ -12,11 +13,23 @@ REQUIRED_CAPABILITIES = {"reactor_adapter", "turbine_adapter", "storage_adapter"
 
 
 def main() -> None:
-    manifest = json.loads(MANIFEST.read_text())
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert manifest.get("schema_version") == 1, "Unsupported module manifest schema"
     assert isinstance(manifest.get("pack"), dict), "Missing pack metadata"
     assert manifest["pack"].get("version"), "Missing Module Pack version"
     assert manifest.get("compatible_core_versions"), "Missing compatible Core versions"
+    installer = (ROOT / "install.lua").read_text(encoding="utf-8")
+    assert 'installerLanguage = language' in installer, (
+        "Installer language selection must activate the installer translation catalogue"
+    )
+    for language_id in ("es_es", "fr_ca", "de_de"):
+        assert language_id in installer, f"Installer is missing its built-in {language_id} catalogue"
+    version_match = re.search(r'^local VERSION = "([^"]+)"', installer, re.MULTILINE)
+    assert version_match, "Could not read HELIOS Core version from install.lua"
+    core_version = version_match.group(1)
+    assert core_version in manifest["compatible_core_versions"], (
+        f"Module Pack does not declare compatibility with HELIOS Core {core_version}"
+    )
 
     capabilities = set()
     module_ids = set()

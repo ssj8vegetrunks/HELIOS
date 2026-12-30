@@ -64,7 +64,7 @@ function loader.manifest(coreVersion)
     if not manifestCache then
         local encoded, reason = readFile(MANIFEST_PATH)
         if not encoded then return nil, "Module manifest unavailable: " .. tostring(reason) end
-        local ok, decoded = pcall(textutils.unserializeJSON, encoded)
+        local ok, decoded = pcall(dofile("/helios/core/compat.lua").decodeJSON, encoded)
         if not ok or type(decoded) ~= "table" then
             return nil, "Module manifest is invalid JSON"
         end

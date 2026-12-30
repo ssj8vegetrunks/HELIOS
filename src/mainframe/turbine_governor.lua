@@ -1,13 +1,9 @@
 local governor = {}
+local calculations = dofile("/helios/core/calculations.lua")
 
 -- @section COMMON FUNCTIONS
-local function clamp(value, minimum, maximum)
-    return math.max(minimum, math.min(maximum, value))
-end
-
-local function round(value)
-    return math.floor(value + 0.5)
-end
+local clamp = calculations.clamp
+local round = calculations.round
 
 local function contains(list, wanted)
     for _, value in ipairs(list or {}) do
@@ -46,11 +42,14 @@ local function saveProfile(memory, control, name, learnedRpm, learnedFlow)
     local target = math.abs(learnedRpm - lowBand) <= math.abs(learnedRpm - highBand)
         and lowBand or highBand
     control.turbineProfiles = control.turbineProfiles or {}
+    local existing = control.turbineProfiles[name] or {}
     control.turbineProfiles[name] = {
         targetRpm = target,
         learnedRpm = learnedRpm,
         flowLimit = learnedFlow and round(learnedFlow) or nil,
         calibrated = true,
+        assistedIdle = existing.assistedIdle == true,
+        maximumPower = tonumber(existing.maximumPower),
     }
     memory.profileDirty = true
     return control.turbineProfiles[name]
@@ -112,6 +111,7 @@ function governor.evaluate(memory, turbine, control, context)
     local previous = memory.turbines[name] or {
         overspeedCount = 0,
         primeRequested = true,
+        startRequested = true,
     }
     local profile = profileFor(control, name)
     local lowBand = tonumber(control.lowBandRpm) or 900
@@ -154,13 +154,61 @@ function governor.evaluate(memory, turbine, control, context)
         result = hold("NO TRUSTED DATA", "Mainframe computer ID is conflicting", false)
     elseif turbine.error then
         result = hold("NO TRUSTED DATA", tostring(turbine.error), false)
+    elseif context.calibrationBlocked == true and context.calibrationDrain == true then
+        local currentFlow = tonumber(turbine.flowRateMax) or 0
+        local capacity = math.max(1, tonumber(turbine.flowRateLimit) or 2000)
+        local drainFlow = math.min(capacity,
+            math.max(1, tonumber(control.reactorCalibrationDrainFlow) or 2000))
+        local action = "HOLD CALIBRATION STEAM SINK"
+        previous.actionSamples = previous.action == action and
+            ((previous.actionSamples or 0) + 1) or 1
+        previous.action = action
+        result = {
+            mode = "automatic",
+            state = "CALIBRATION STEAM SINK",
+            action = action,
+            reason = ("Consuming up to %.0f mB/t for reactor calibration; source buffer %.1f%%"):
+                format(drainFlow,
+                    tonumber(context.calibrationDrainBufferPercent) or 0),
+            trusted = true,
+            currentActive = turbine.active,
+            recommendedActive = true,
+            currentFlow = currentFlow,
+            recommendedFlow = drainFlow,
+            currentInductor = turbine.inductorEngaged,
+            recommendedInductor = true,
+            actionSamples = previous.actionSamples,
+        }
+    elseif context.calibrationBlocked == true and not profile then
+        local action = "ISOLATE TURBINE"
+        previous.actionSamples = previous.action == action and
+            ((previous.actionSamples or 0) + 1) or 1
+        previous.action = action
+        result = {
+            mode = "automatic",
+            state = "QUEUED / ISOLATED",
+            action = action,
+            reason = tostring(context.calibrationBlockReason or
+                "Waiting for earlier plant calibration"),
+            trusted = true,
+            currentActive = turbine.active,
+            recommendedActive = false,
+            currentFlow = tonumber(turbine.flowRateMax),
+            recommendedFlow = 0,
+            currentInductor = turbine.inductorEngaged,
+            recommendedInductor = false,
+            actionSamples = previous.actionSamples,
+        }
     elseif turbine.active == false then
-        if previous.startRequested == true then
+        local dispatchMode = tostring(context.dispatchMode or "COASTING")
+        local shouldStart = profile == nil or dispatchMode == "GENERATING" or
+            dispatchMode == "ASSISTED IDLE"
+        if shouldStart then
             result = {
                 mode = "automatic",
                 state = "STARTING",
                 action = "START TURBINE",
-                reason = "Calibration requested; activate and verify this turbine",
+                reason = "Automatic startup requested; activate and verify this turbine",
                 trusted = true,
                 currentActive = false,
                 recommendedActive = true,
@@ -168,7 +216,8 @@ function governor.evaluate(memory, turbine, control, context)
                 actionSamples = 1,
             }
         else
-            result = hold("OFFLINE", "Turbine is not active")
+            result = hold("OFFLINE", shouldStart and "Turbine is not active" or
+                "No plant generation or assisted-idle request")
         end
     elseif turbine.active ~= true then
         result = hold("NO STATE DATA", "Turbine active-state telemetry is unavailable", false)
@@ -691,6 +740,29 @@ function governor.evaluate(memory, turbine, control, context)
                 action = "OBSERVE 900 BAND"
                 reason = "Watching the fallback RPM trend"
             end
+        elseif tostring(context.dispatchMode or "GENERATING") ~= "GENERATING" then
+            local assisted = tostring(context.dispatchMode) == "ASSISTED IDLE"
+            local idleFloor = target * (tonumber(control.assistedIdleRpmRatio) or 0.75)
+            recommendedInductor = false
+            recommendedFlow = 0
+            if assisted and rpm < idleFloor then
+                recommendedFlow = math.min(flowMaximum,
+                    tonumber(control.assistedIdleFlow) or 250)
+                state, action = "IDLE BOOST", "PULSE STEAM"
+                reason = ("Assisted idle restoring rotor above %.0f RPM"):format(idleFloor)
+            elseif assisted then
+                state, action = "ASSISTED IDLE", "COAST"
+                reason = ("Warm reserve coasting above %.0f RPM"):format(idleFloor)
+            else
+                state, action = "COASTING", "COAST"
+                reason = "Generation not requested; inductor disengaged and steam closed"
+            end
+        elseif rpm < target - deadband and turbine.inductorEngaged == false then
+            recommendedInductor = false
+            recommendedFlow = math.min(flowMaximum,
+                tonumber(profile.flowLimit) or flowMaximum)
+            state, action = "SPOOLING", "RELEASE LOAD"
+            reason = "Generation requested; spool unloaded to the learned target"
         else
             recommendedInductor = true
             if turbine.inductorEngaged == false then
@@ -750,6 +822,8 @@ function governor.evaluate(memory, turbine, control, context)
             calibrationSpoolRpm = previous.phase == "SPOOL_LOW" and lowBand or highBand,
             calibrationSettleCount = previous.settleCount or 0,
             calibrationSettleSamples = settleSamples,
+            dispatchMode = tostring(context.dispatchMode or "GENERATING"),
+            assistedIdle = profile and profile.assistedIdle == true or false,
         }
         if action ~= "HOLD" and action ~= "WAIT FOR SPEED" and
            action ~= "WAIT FOR STEAM SOURCE" and
@@ -840,15 +914,20 @@ function governor.apply(memory, turbine, control, context, writers)
         previous.lastAttemptAt = now
         local ok, appliedActive, appliedFlow, appliedInductor, reason =
             true, nil, nil, nil, nil
-        if needsActive then
-            ok, appliedActive, reason = writers.setActive(
-                turbine, plan.recommendedActive)
+        -- Isolate a queued turbine before deactivating it so it cannot consume
+        -- another unit's calibration steam during the state transition.
+        local stopping = needsActive and plan.recommendedActive == false
+        if not stopping and needsActive then
+            ok, appliedActive, reason = writers.setActive(turbine, true)
         end
         if ok and needsInductor then
             ok, appliedInductor, reason = writers.setInductor(turbine, plan.recommendedInductor)
         end
         if ok and needsFlow then
             ok, appliedFlow, reason = writers.setFlowLimit(turbine, proposed)
+        end
+        if ok and stopping then
+            ok, appliedActive, reason = writers.setActive(turbine, false)
         end
         if ok then
             previous.lastAppliedAt = now
@@ -895,13 +974,63 @@ end
 
 function governor.evaluateAll(memory, turbines, control, context)
     local present = {}
+    local calibrationName
+    local calibrationDrainName
+    if context and context.calibrationBlocked == true and
+       context.calibrationDrainNeeded == true then
+        local candidates={}
+        for _, turbine in ipairs(turbines or {}) do
+            if not turbine.error then candidates[#candidates+1]=turbine end
+        end
+        local selectedIndex=1
+        for index,turbine in ipairs(candidates) do
+            if tostring(turbine.name)==tostring(memory.calibrationDrainName) then selectedIndex=index;break end
+        end
+        local selected=candidates[selectedIndex]
+        if selected and selected.active==true and
+           (tonumber(context.calibrationDrainBufferPercent) or 0)>15 and
+           (tonumber(selected.flowRate) or 0)<=1 then
+            memory.calibrationDrainNoFlow=(memory.calibrationDrainNoFlow or 0)+1
+        else memory.calibrationDrainNoFlow=0 end
+        if #candidates>1 and (memory.calibrationDrainNoFlow or 0)>=10 then
+            selectedIndex=selectedIndex%#candidates+1;selected=candidates[selectedIndex]
+            memory.calibrationDrainNoFlow=0
+        end
+        calibrationDrainName=selected and tostring(selected.name) or nil
+        memory.calibrationDrainName=calibrationDrainName
+    else memory.calibrationDrainName=nil;memory.calibrationDrainNoFlow=0 end
+    if not (context and context.calibrationBlocked == true) then
+        for _, turbine in ipairs(turbines or {}) do
+            local name = tostring(turbine.name)
+            if not turbine.error and profileFor(control or {}, name) == nil then
+                calibrationName = name
+                break
+            end
+        end
+    end
     for _, turbine in ipairs(turbines or {}) do
-        present[tostring(turbine.name)] = true
-        turbine.governor = governor.evaluate(memory, turbine, control, context)
+        local name = tostring(turbine.name)
+        present[name] = true
+        local turbineContext = {}
+        for key, value in pairs(context or {}) do turbineContext[key] = value end
+        turbineContext.calibrationDrain = name == calibrationDrainName
+        if profileFor(control or {}, name) == nil and
+           ((context and context.calibrationBlocked == true) or name ~= calibrationName) then
+            turbineContext.calibrationBlocked = true
+            turbineContext.calibrationBlockReason = context and context.calibrationBlocked == true and
+                context.calibrationBlockReason or
+                (calibrationName and ("Waiting for turbine " .. calibrationName .. " calibration") or
+                    "Waiting for turbine calibration")
+        end
+        turbineContext.dispatchMode = turbine.dispatchMode or "GENERATING"
+        turbine.governor = governor.evaluate(memory, turbine, control, turbineContext)
     end
+    -- LuaJ 2.x can invalidate next() when removing its current key.
+    local expired = {}
     for name in pairs(memory.turbines or {}) do
-        if not present[name] then memory.turbines[name] = nil end
+        if not present[name] then expired[#expired + 1] = name end
     end
+    for _, name in ipairs(expired) do memory.turbines[name] = nil end
     return turbines
 end
 

@@ -1,35 +1,32 @@
 #!/usr/bin/env python3
-"""Rebuild install.lua's embedded FILES table from src/."""
+"""Compatibility entrypoint for the modular HELIOS packaging build."""
 
+import subprocess
+import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-INSTALLER = ROOT / "install.lua"
-START = "FILES = {\n"
-END = "\n}\n\nlocal function installStartup()"
-
-
-def lua_long_string(text: str) -> str:
-    equals = "="
-    while f"]{equals}]" in text:
-        equals += "="
-    return f"[{equals}[\n{text.rstrip()}\n]{equals}]"
 
 
 def main() -> None:
-    installer = INSTALLER.read_text()
-    before, remainder = installer.split(START, 1)
-    _, after = remainder.split(END, 1)
-
-    entries = []
-    for source in sorted((ROOT / "src").rglob("*.lua")):
-        relative = source.relative_to(ROOT / "src").as_posix()
-        entries.append(f'    ["{relative}"] = {lua_long_string(source.read_text())},')
-
-    rebuilt = before + START + "\n\n".join(entries) + END + after
-    INSTALLER.write_text(rebuilt)
-    print(f"Embedded {len(entries)} Lua programs in {INSTALLER.name}")
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "build_packages.py")], check=True)
+    installer = ROOT / "install.lua"
+    # Embed the canonical compatibility module into the standalone bootstrap.
+    contents = installer.read_text(encoding="utf-8")
+    start, end = "-- BEGIN GENERATED COMPAT", "-- END GENERATED COMPAT"
+    prefix, rest = contents.split(start, 1)
+    _, suffix = rest.split(end, 1)
+    compat = (ROOT / "src" / "runtime" / "platform.lua").read_text(encoding="utf-8")
+    installer.write_text(prefix + start + "\nlocal compat = (function()\n" + compat +
+                         "end)()\n" + end + suffix, encoding="utf-8", newline="\n")
+    probe = ROOT / "runtime_probe.lua"
+    probe.write_text("-- Standalone, read-only HELIOS runtime diagnostic. Generated; do not edit.\n"
+                     "local runtime = (function()\n" + compat + "end)()\n"
+                     "local phase = (...) == \"bootstrap\" and \"bootstrap\" or \"runtime\"\n"
+                     "runtime.showReport(runtime.inspect(nil, phase))\n", encoding="utf-8", newline="\n")
+    print(f"Runtime probe: {probe.stat().st_size} bytes ({probe.name})")
+    print(f"Modular bootstrap: {installer.stat().st_size} bytes ({installer.name})")
 
 
 if __name__ == "__main__":

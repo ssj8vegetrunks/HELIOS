@@ -1,6 +1,9 @@
 -- @section MODULE PACK DOWNLOAD AND VALIDATION
 local manager = {}
-local BASE_URL = "https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/agent/alpha14-release/module-pack"
+local function baseUrl()
+    local config = dofile("/helios/core/config.lua").load()
+    return "https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/" .. config.releaseBranch .. "/module-pack"
+end
 local MODULE_DIR = "/helios/modules"
 local STAGE_DIR = "/.helios-module-update"
 local BACKUP_DIR = "/helios/modules.previous"
@@ -9,7 +12,7 @@ local function fetchText(url)
     if not http or not http.get then
         return nil, "CC:Tweaked HTTP is disabled"
     end
-    local handle, reason = http.get(url)
+    local handle, reason = http.get(url, nil, true)
     if not handle then return nil, tostring(reason) end
     local contents = handle.readAll()
     handle.close()
@@ -19,7 +22,7 @@ end
 local function writeFile(path, contents)
     local parent = fs.getDir(path)
     if parent ~= "" and not fs.exists(parent) then fs.makeDir(parent) end
-    local handle, reason = fs.open(path, "w")
+    local handle, reason = fs.open(path, "wb")
     if not handle then return false, reason end
     local wrote, writeReason = pcall(handle.write, contents)
     local closed, closeReason = pcall(handle.close)
@@ -77,9 +80,9 @@ local function compatible(manifest, coreVersion)
 end
 
 local function download(coreVersion)
-    local encoded, reason = fetchText(BASE_URL .. "/manifest.json")
+    local encoded, reason = fetchText(baseUrl() .. "/manifest.json")
     if not encoded then return nil, "Could not download Module Pack manifest: " .. reason end
-    local ok, manifest = pcall(textutils.unserializeJSON, encoded)
+    local ok, manifest = pcall(dofile("/helios/core/compat.lua").decodeJSON, encoded)
     if not ok or type(manifest) ~= "table" then
         return nil, "Downloaded Module Pack manifest is invalid"
     end
@@ -101,7 +104,7 @@ local function download(coreVersion)
                 return nil, "Module Pack contains an unsafe path: " .. tostring(path)
             end
             if not downloaded[path] then
-                local contents, fileReason = fetchText(BASE_URL .. "/" .. path)
+                local contents, fileReason = fetchText(baseUrl() .. "/" .. path)
                 if not contents then
                     fs.delete(STAGE_DIR)
                     return nil, "Could not download " .. path .. ": " .. tostring(fileReason)

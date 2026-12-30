@@ -3,6 +3,16 @@ local ui = {}
 local idConflicts = {}
 local systemVersion
 local criticalAlarm = false
+local accessibilityConfig
+local accessibility
+
+function ui.configure(config)
+    accessibilityConfig = config
+    if fs and fs.exists and fs.exists("/helios/core/accessibility.lua") then
+        local ok, loaded = pcall(dofile, "/helios/core/accessibility.lua")
+        if ok then accessibility = loaded end
+    end
+end
 
 function ui.setVersion(version)
     systemVersion = version and tostring(version) or nil
@@ -80,7 +90,7 @@ function ui.block(value, colour, maxRows)
     return rows
 end
 
-function ui.header(role, subtitle)
+function ui.header(role, subtitle, afterTitle)
     ui.prepare()
     if #idConflicts > 0 then
         local width = select(1, term.getSize())
@@ -114,6 +124,7 @@ function ui.header(role, subtitle)
     term.setCursorPos(1, row + 1)
     term.setTextColor(colors.lightGray)
     print(subtitle)
+    if type(afterTitle) == "function" then afterTitle() end
     term.setTextColor(colors.gray)
     print(string.rep("-", math.min(select(1, term.getSize()), 40)))
     term.setTextColor(colors.white)
@@ -125,6 +136,9 @@ function ui.status(label, value, colour)
     term.setTextColor(colors.lightGray)
     write(string.sub(prefix, 1, width))
     term.setTextColor(colour or colors.white)
+    if accessibility and colour then
+        value = accessibility.decorate(value, accessibility.levelForColour(colour), accessibilityConfig)
+    end
     local x = select(1, term.getCursorPos())
     print(string.sub(tostring(value), 1, math.max(0, width - x + 1)))
     term.setTextColor(colors.white)

@@ -1,5 +1,18 @@
 # HELIOS Control Boundary
 
+## Draconic lifecycle governor
+
+The Draconic Guardian treats its commissioned export as a conservative baseline,
+not a permanent maximum. While Assisted MAX is selected it proves higher export
+points in five-percent fuel-conversion bands and independently trims field input
+toward stable containment. A point is retained only after a thirty-second stable
+observation window.
+
+Historical late-cycle settings are never applied to a fresh core. A detected
+drop in fuel conversion clears current-cycle proofs, returns both gates to the
+commissioned baseline, and requires the new cycle to prove its path forward.
+Stored profiles guide later bands but never bypass live safety interlocks.
+
 ## Guarded manual authority (1.6 alpha)
 
 - Manual authority requires separate ARM and CONFIRM actions.
@@ -52,16 +65,18 @@ The Power Control screen now runs a guarded automatic turbine governor.
   aborts calibration, saves no profile, and raises a global warning.
 - Three consecutive samples at or above 2000 RPM confirm overspeed and propose
   a zero flow limit with the inductor engaged.
-- Missing, inactive, conflicting, maintenance, or unsupported telemetry produces `HOLD`.
+- A newly discovered inactive turbine receives one verified automatic startup
+  command so a factory-default plant can enter calibration. Missing, conflicting,
+  maintenance, or unsupported telemetry still produces `HOLD`.
 - Rejected, unsupported, or unverifiable writes produce a global control-fault warning.
 - Governor state and recommendations are sent to assigned remote terminals.
 - Mainframe monitors may navigate the interface by touch.
 - Remote terminals remain read-only.
 
-The mainframe also runs a guarded steam-demand governor for one actively
-cooled reactor:
+The mainframe runs a guarded reactor-fleet governor:
 
-- Trusted demand is the sum of configured intake limits for all active turbines.
+- Trusted demand is the sum of requested intake for dispatched turbines, plus
+  any limited assisted-idle pulse currently needed to preserve warm reserve.
 - Active steam production targets 15% above trusted turbine demand so reactor,
   pipe, reservoir, and turbine buffers stay charged. Full-buffer overflow is
   exhausted by the loop rather than causing HELIOS to cancel that reserve.
@@ -69,8 +84,30 @@ cooled reactor:
   prepared before turbine calibration begins.
 - Trusted turbine demand starts an offline steam reactor through verified
   `setActive(true)` control and read-back.
-- Power-mode reactors are telemetry-only and are excluded from every steam
-  demand, readiness, and capacity decision.
+- Newly discovered reactors are commissioned one at a time. Steam reactors
+  learn against an independent test target even without turbine demand; power
+  reactors record observed FE/t capability.
+- Calibrated power reactors recharge against the combined, capacity-weighted
+  external storage reserve. They start below the low threshold (or on startup
+  when below the high threshold), charge to the high threshold, then remain in
+  standby until reserve falls below the low threshold again. Full storage also
+  pauses unfinished power-reactor commissioning.
+- Steam demand is assigned across calibrated steam reactors by learned capacity.
+- A plant dispatcher first decides whether storage requires recharge. Once the
+  low threshold starts a recharge cycle, it dispatches every commissioned
+  generator at its learned safe capacity until storage reaches the high
+  threshold. The storage bank is treated as productive load even when measured
+  grid flow is already positive. Outside a recharge cycle, turbines coast with
+  steam closed and inductors disengaged.
+- Mainframe dispatches a remote Draconic Guardian by `MIN`, `MED`, or `MAX`
+  service level. The Guardian establishes containment before ramping toward its
+  locally proven value and retains all thermal and field authority. When demand
+  ends it remains online in a self-sustaining idle until 95% fuel conversion;
+  only emergency protection or fuel retirement stops the core.
+- Each calibrated turbine has a persistent **Steam-assisted idle** option.
+  Enabled turbines remain as warm reserve: HELIOS sends a limited steam pulse
+  only after rotor speed falls below its standby floor; disabled turbines simply
+  coast until a large demand selects them for unloaded spooling.
 - HELIOS spreads each rod-equivalent setting across all fuel columns as evenly as possible.
 - A 25-rod setting of 0.26 equivalent becomes one rod at 98% insertion and 24 at 99%.
 - A new or unbalanced bank first moves to zero exposure and cools before learning begins.
@@ -103,7 +140,8 @@ cooled reactor:
   reserve output after the loop is stable.
 - Zero active turbine demand gradually inserts all rods to 100%.
 - Missing or untrusted turbine demand, maintenance, ID conflict, and unsupported telemetry hold.
-- More than one steam reactor holds until explicit reactor-to-turbine routing is implemented.
+- Multiple steam reactors report aggregate readiness while each retains its
+  own assigned demand and learned-capacity display.
 - Reactor actuator rejection or read-back mismatch raises a global control fault.
 - A reactor that cannot meet demand at 0% insertion, or cannot reduce output at 100%, raises a global steam-capacity warning.
 
@@ -137,9 +175,10 @@ interface until user tuning controls and their validation limits are implemented
 
 ## Next implementation order
 
-1. Validate coordinated reactor-first startup on the live plant
-2. Explicit reactor-to-turbine routing for multiple steam loops
-3. Storage-based plant demand coordinator
-4. Action history and user-defined tuning controls
+1. Expand the seven-day Event Viewer from its completed archive/viewer foundation to reactor, turbine, storage, alarm, networking, and operator-action events
+2. Validate coordinated factory-default startup on the live plant
+3. Explicit reactor-to-turbine routing for multiple steam loops
+4. Storage-based plant demand coordinator
+5. User-defined tuning controls
 
 The mainframe remains the only component allowed to issue hardware commands.

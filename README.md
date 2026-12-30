@@ -1,20 +1,127 @@
-# HELIOS - v1.6.0 Alpha 3 Manual Plant Control
+# HELIOS - Validated Public Alpha
+
+The main branch hosts the latest validated public alpha of HELIOS, an
+industrial power management suite for ComputerCraft and CC:Tweaked.
+The testing/public-alpha branch remains the public development and testing
+channel. Alpha releases are not final stable releases.
+
+This release includes the standalone read-only Probe, Draconic Guardian,
+and a module starter for Lua developers.
+
+The Draconic Guardian is a dedicated, locally authoritative controller with
+adaptive lifecycle calibration, persistent operating data, guarded manual
+control, and read-only facility telemetry for a HELIOS Mainframe.
+
+## Release channels
+
+- **Validated public alpha (main):** the installer below selects main by
+  default and downloads packages from one resolved Git revision.
+- **Development/testing:** [testing/public-alpha](https://github.com/ssj8vegetrunks/HELIOS/tree/testing/public-alpha)
+  retains its existing installer URL and independent update channel.
+- Existing testing installations stay on testing until the operator chooses
+  to run the main installer. Reinstall using the same computer role to
+  migrate while preserving configuration, calibration, and data.
+- Run `helios status` to confirm the installed release channel. Use the
+  matching channel installer for subsequent upgrades and optional packages.
+
+## Quick start
+
+Install HELIOS Core (choose Mainframe or Remote when prompted).
+
+**Alpha 64 / Runtime 1.0.0-alpha.3 (Master SCRAM):** This update adds a plant-wide latched emergency shutdown with a five-second abort window. Update Mainframe, Guardian and Remote Terminal together; see [the SCRAM testing guide](docs/TESTING.md#master-scram-alpha-64). Developer in-game testing confirmed Master SCRAM functioned as intended.
+
+**Alpha 63 compatibility baseline:** the installer selects native or bundled
+capabilities instead of requiring a separate legacy build. GitHub-based
+installation and startup have been tested on StoneBlock (Minecraft 1.12.2,
+ComputerCraft 1.80pr1) and ATM10 v7.2 (Minecraft 1.21.1, CC:Tweaked).
+Run `helios runtime` for a capability report; compatibility with other hosts
+and hardware modules remains subject to testing.
+
+On modern CraftOS:
+
+```lua
+wget run https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/main/install.lua
+```
+
+On legacy CraftOS versions which do not support the `wget run` command, download and run separately:
+
+```lua
+wget https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/main/install.lua helios-install64
+helios-install64
+```
+
+Run the standalone read-only hardware Probe:
+
+```lua
+wget run https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/main/discovery_probe.lua
+```
+
+Install or update the standalone Draconic Guardian:
+
+```lua
+wget run https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/main/draconic_guardian.lua
+```
+
+The command above is the legacy one-session launch. For persistent Guardian
+settings and automatic startup, run the HELIOS installer and select
+`Draconic Reactor Guardian`. Its calibration, manual values, and Overdrive
+preset are stored under `/helios/data/`, and its facility telemetry is
+advertised to a HELIOS Mainframe over `helios.facility.v1`.
+
+Start with the [tester guide](docs/TESTING.md), [site map](docs/SITE_MAP.md),
+[dependency map](docs/DEPENDENCY_MAP.md), [language-pack contract](docs/LANGUAGE_PACKS.md),
+[accessibility guide](docs/ACCESSIBILITY.md), [storage guide](docs/STORAGE.md),
+or [module template](module-template/README.md).
+
+Core `1.6.0-alpha.27` keeps English (`en_us`) locally as the dependable fallback. Canadian French
+(`fr_ca`), Spanish (`es_es`), German (`de_de`), and Pirate English (`en_pi`) are optional packs:
+`helios language install <id>`. This keeps complete HELIOS control and safety local without making
+every computer store every translation.
+Fresh installations use HELIOS High Contrast by default; upgrades preserve the user's selected palette.
+
+> Public Alpha means the interfaces are testable, not yet final. Please include
+> HELIOS/Core version, computer role, peripheral names, reproduction steps, and
+> the exact error when reporting a defect.
+
+# HELIOS - v1.6.0 Alpha 6 Localization Contract
 
 Industrial power management for **CC:Tweaked** and **Extreme Reactors**.
 
-HELIOS Core and its peripheral adapters are now independently versioned. The
-mainframe installer retrieves the official Module Pack from GitHub; remote
-terminals install Core only. The tested reactor, turbine, and storage adapter
-logic is unchanged in this first modular release.
+This development milestone freezes the tested Alpha 3 manual-control/text-UI
+build and introduces the first versioned graphical UI boundary. Renderers now
+receive sanitized, serializable snapshots and may submit only documented
+command envelopes through guarded Core handlers. See
+[`docs/UI_API.md`](docs/UI_API.md). No graphical renderer or new actuator path
+is given actuator access; the finished text UI remains the dependable built-in
+fallback and exclusive manual-control interface.
+
+The first read-only graphical monitor is now available as the default mainframe
+view. It provides plant readiness, startup/calibration/error reporting, reactor
+output and fuel bars, a five-zone turbine RPM gauge, and storage capacity/fill/
+draw telemetry. Remote terminals render the same graphical pages from their
+assigned read-only snapshots. See [`docs/GUI.md`](docs/GUI.md).
+
+The selectable `control-room` GUI module adds a fixed large-screen instrument
+layout with aggregate plant dials and a live governor-activity panel. Select it
+under Advanced > Settings > GUI Module or run `helios gui set control-room`.
+Smaller displays automatically retain the built-in interface.
+
+HELIOS now uses a small modular bootstrap. It reads `packages/manifest.json`,
+then downloads only shared Core, the selected computer role, its required
+dependencies, and operator-selected features. A Mainframe receives the official
+hardware adapters; Terminals, Guardians, and Profilers do not. Guardian code is
+never installed on a Mainframe. The tested reactor, turbine, and storage adapter
+logic remains independently versioned in the official Module Pack.
 
 This milestone adds guarded reactor steam regulation to the automatic turbine
-governor. HELIOS now matches one steam reactor to the trusted intake
-requested by its active turbines, reducing fuel waste without starving them.
+governor. HELIOS now matches steam-reactor output to the trusted intake
+requested by its dispatched turbines, reducing fuel waste without starving them.
 The existing touch interface and network-ID protection remain online:
 
 - the active HELIOS page is mirrored to every attached CC:Tweaked monitor;
 - mainframe monitors provide touch navigation, device selection, rescan, settings access, and alarm silence;
 - remote-terminal monitors provide read-only telemetry navigation, local alarm silence, and speaker testing;
+- remote computer screens accept mouse clicks for the same read-only navigation;
 - monitors may be attached or detached while HELIOS is running;
 - the same display layer works on both mainframes and remote-terminal roles;
 - monitor text scale defaults to `0.5` to fit the terminal layout;
@@ -63,12 +170,16 @@ The existing touch interface and network-ID protection remain online:
 - confirmed turbine overspeed becomes a system-wide critical alarm;
 - rejected or unverifiable actuator commands become system-wide control-fault warnings;
 - the dashboard reports live automatic, calibration, maintenance, and fault state instead of the obsolete observe-only banner;
-- one steam reactor follows the summed configured intake of all active turbines;
+- calibrated steam reactors share the summed configured intake of dispatched turbines;
 - managed turbine calibration waits for its steam reactor to start and supply
   the full intake instead of failing while reactor output is still rising;
 - an offline steam reactor is started through verified activation control when
   active turbine demand exists;
-- power-mode reactors remain telemetry-only and never enter steam alarms or control;
+- newly discovered steam and power reactors enter a sequential commissioning
+  queue, learn their capability, and return to ready/standby when unneeded;
+- calibrated power reactors recharge against the combined, capacity-weighted
+  storage reserve with low/high hysteresis, dispatching the full commissioned
+  generation fleet throughout an active recharge cycle;
 - reactor exposure is spread as evenly as possible across every fuel column;
 - one-percent insertion differences provide 0.01 rod-equivalent fine control;
 - steam control uses a rolling average and a 2.5% reserve above turbine demand;
@@ -98,7 +209,8 @@ The existing touch interface and network-ID protection remain online:
 
 The existing telemetry foundation includes:
 
-- one installer for both machine roles;
+- one small bootstrap for Mainframe, Terminal, Guardian, and Profiler roles;
+- explicit package manifests prevent new source files from silently entering every installation;
 - persistent `mainframe` or `terminal` configuration;
 - terminal assignments for `reactor`, `turbine`, `battery`, or `all`;
 - one role-aware launcher;
@@ -146,6 +258,9 @@ helios scan
 helios reactors
 helios turbines
 helios storage
+helios logs
+helios archive status
+helios language list
 helios modules update
 ```
 
@@ -157,6 +272,7 @@ The installed layout is:
   config.lua
   helios.lua
   core/
+    calculations.lua
     config.lua
     display.lua
     module_loader.lua
@@ -178,11 +294,14 @@ The installed layout is:
       storage_adapter.lua
   terminal/
     main.lua
-/startup/99-helios.lua
+/startup/50-helios.lua
 ```
 
 See [`docs/MODULE_API.md`](docs/MODULE_API.md) for the manifest, compatibility,
 and adapter-loading contract.
+
+See [`docs/LOGGING.md`](docs/LOGGING.md) for the seven-day Event Viewer,
+language-aware event records, filters, and storage limits.
 
 If `/startup` is already a program, the installer asks permission before
 converting it into a startup directory. The original is preserved as
@@ -202,6 +321,49 @@ manual operation mark the registry as outdated without scanning. Ending
 maintenance, reaching its timeout, or restarting HELIOS performs a clean scan;
 the saved default is then restored. The default timeout is 30 minutes.
 
+### Standalone Discovery Probe
+
+`discovery_probe.lua` is a read-only compatibility tool that can be run before
+installing HELIOS. It inventories every attached peripheral, identifies reactors,
+turbines, and energy storage, and saves a full report as
+`helios-discovery-report.txt`. Results are paged in the terminal so no output
+is lost on smaller screens; press `S` at any page to skip directly to the
+saved report. It changes no device settings.
+
+```lua
+wget run https://raw.githubusercontent.com/ssj8vegetrunks/HELIOS/agent/ui-module-contract-alpha4/discovery_probe.lua
+```
+
+After HELIOS is installed, run the same inventory with `helios probe`.
+
+### Draconic Guardian
+
+The Draconic Guardian is a separate, dedicated controllerâ€”not a normal HELIOS
+mainframe module. Its controller computer must have one local reactor-side
+component, one local output flow gate, a local wired modem/peripheral hub, and
+exactly one remote field-input flow gate. A normal HELIOS mainframe must never
+control these peripherals through its modem network.
+
+The Guardian presents four familiar Draconic-style instruments (saturation,
+field strength, fuel reserve, and output) plus live raw telemetry. In `AUTO`,
+the Mainframe can dispatch a commissioned Guardian at `MIN`, `MED`, or `MAX`.
+The Guardian establishes containment before ramping, retains thermal and field
+authority, and falls back to self-sustaining idle if its renewable command lease
+expires. `ASSISTED MANUAL` offers
+OFF/MIN/MED/MAX output selections
+after automatic commissioning. The Guardian performs this entirely locally: it
+starts the reactor if required, sets a conservative 50k RF/t export, holds the
+field target, and requires twenty stable samples before unlocking output
+selection. This creates an initial safe ceiling rather than attempting to
+discover the reactor's maximum output.
+Hard fuel, field, and temperature interlocks remain active in assisted mode.
+
+`UNRESTRICTED CONTROL` is intentionally harder to enter: the operator must
+complete all four on-screen interlocks. It adds an OVERDRIVE selection and stops
+automatic intervention, while retaining prominent live warnings. Restoring
+automatic control is always a single button. Commissioning never ramps an
+unknown reactor; it proves one conservative, contained operating point first.
+
 Use the left and right arrow keys to change the maintenance timeout. The old
 `T` shortcut was removed because it conflicts with ATM10's inventory trash
 overlay. While maintenance is active, the on-screen countdown refreshes once
@@ -218,8 +380,8 @@ threshold is 20% and the critical threshold is 5%. Clicking
 `[ SILENCE ALARM ]` silences only the current condition. A different or more
 severe alarm can still sound, and silence resets after the condition clears.
 
-For one steam reactor, HELIOS totals the configured intake requested by
-all active turbines and regulates exposed rod-equivalents until reactor steam
+HELIOS totals the configured intake requested by dispatched turbines and
+distributes it across calibrated steam reactors, regulating exposed rod-equivalents until steam
 production matches that demand plus a 15% reserve. Total exposure is spread
 across every fuel column as evenly as integer insertion levels allow. For
 example, 0.26 equivalent on 25 rods becomes one rod at 98% insertion and 24 at
@@ -237,9 +399,10 @@ Peripherals without readable buffer capacity retain the full-steam preflight
 fallback. A power-mode reactor is never considered a steam source.
 
 The reactor governor holds during maintenance, ID conflict, missing or
-untrusted turbine telemetry, unsupported rod control, or when more than one
-steam reactor is active. Multiple reactor loops need explicit routing before
-HELIOS will control them.
+untrusted turbine telemetry, or unsupported rod control. Reactor commissioning
+is sequential so only one new unit performs a learning test at a time. Power
+commissioning pauses while storage is full rather than generating into a
+saturated network.
 
 The adapter is deliberately tolerant of several Extreme Reactors API naming
 variants. Unsupported measurements display `N/A` rather than stopping HELIOS.
@@ -298,9 +461,23 @@ A monitor driven by a remote terminal remains read-only. Its touch buttons may
 change the locally displayed device, test its speaker, or silence its local
 speaker, but cannot change mainframe settings or call power hardware.
 
-The display uses text scale `0.5`. A monitor must be physically large enough to
-show the computer-sized layout; content outside a smaller monitor is safely
-clipped.
+The display uses text scale `0.5`. When screens of different sizes are mirrored,
+HELIOS lays out the page for the smallest attached screen so navigation and
+critical status remain visible rather than being clipped.
+
+Mainframes announce their control authority over HELIOS networking. A lone new
+mainframe controls normally. If two unassigned mainframes discover each other,
+both pause actuator commands and show an authority choice on HOME. Choosing
+`KEEP CONTROL` persists control on that computer and defaults the peer to
+persisted monitoring-only mode. Simultaneous control claims are resolved safely
+by computer ID, so only one governor can issue commands.
+
+Before a fresh mainframe installation begins, the installer listens for an
+existing HELIOS mainframe for three seconds. If one answers, installation is
+refused and the operator is directed to install a Remote Terminal instead.
+Reinstalling or upgrading the mainframe already configured on that computer is
+still allowed. Runtime authority protection remains active for simultaneous
+installs, copied disks, and mainframes that were offline during this check.
 
 ## Remote terminals
 
@@ -343,10 +520,10 @@ overspeed readings engage the inductor, cut steam, and raise a global alarm.
 Missing or untrusted telemetry always produces HOLD.
 
 `AUTOMATIC` remains selected and tuning controls remain locked. HELIOS may
-change a turbine's configured flow limit and inductor state, plus the individual
-control-rod insertion and active state of one steam reactor. It still cannot
-control a power-mode reactor, start or stop a turbine, change venting, eject
-fuel, or eject waste.
+start a newly discovered inactive turbine, change its configured flow limit and
+inductor state, plus control the individual rods and active state of one steam
+reactor. It still cannot control a power-mode reactor, automatically stop a
+turbine, change venting, eject fuel, or eject waste.
 
 See [`docs/CONTROL.md`](docs/CONTROL.md) for the concise control boundary and
 planned governor order.
@@ -362,7 +539,12 @@ trusting directed telemetry.
 
 ## Scope boundary
 
-Remote terminals remain read-only. The mainframe may control only turbine flow
-limits, turbine inductors, and the verified active state and individual rods of
-one steam reactor. Multi-reactor routing, storage coordination, graphs, and
-additional specialized storage adapters come later.
+Remote terminals remain read-only. The mainframe controls turbine flow limits,
+turbine inductors, verified reactor active state, and individual steam-reactor
+rods. It does not alter fluid or item port modes. Facility-level orchestration
+and additional specialized storage adapters come later.
+
+### HELIOS runtime (public alpha)
+Run `helios runtime` to view the installed runtime capability report, or
+`runtime_probe` (standalone) before installing. See
+[Runtime Contract 1](docs/RUNTIME_API.md) for provider semantics and limitations.
