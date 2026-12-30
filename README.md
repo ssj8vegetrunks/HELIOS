@@ -13,7 +13,7 @@ control, and read-only facility telemetry for a HELIOS Mainframe.
 
 Install HELIOS Core (choose Mainframe or Remote when prompted).
 
-**Alpha 64 / Runtime 1.0.0-alpha.3 (Master SCRAM test build):** This update adds a plant-wide latched emergency shutdown with a five-second abort window. Update Mainframe, Guardian and Remote Terminal together; see [the SCRAM testing guide](docs/TESTING.md#master-scram-development-preview). In-game validation is pending.
+**Alpha 64 / Runtime 1.0.0-alpha.3 (Master SCRAM):** This update adds a plant-wide latched emergency shutdown with a five-second abort window. Update Mainframe, Guardian and Remote Terminal together; see [the SCRAM testing guide](docs/TESTING.md#master-scram-alpha-64). Developer in-game testing confirmed Master SCRAM functioned as intended.
 
 **Alpha 63 compatibility baseline:** the installer selects native or bundled
 capabilities instead of requiring a separate legacy build. GitHub-based

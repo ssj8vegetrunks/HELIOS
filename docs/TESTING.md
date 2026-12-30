@@ -52,7 +52,11 @@ Include:
 Never publish world files, server addresses, passwords, tokens, or private
 network information with a report.
 
-## Master SCRAM (development preview)
+## Master SCRAM (Alpha 64)
+
+Developer in-game test: passed; the operator reported that Master SCRAM
+functioned properly. This is confirmation of the feature test, not a claim
+that every individual case in the matrix below has been verified.
 
 Master SCRAM is available on the mainframe graphical view (including the core
 toolbar drawn over custom monitor GUIs). F8 arms the control and F9 starts a
